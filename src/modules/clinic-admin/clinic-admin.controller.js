@@ -94,7 +94,7 @@ const getBranches = async (req, res, next) => {
 
     const whereClause = (userRole === 'SUPER_ADMIN' && !userClinicId)
       ? {}
-      : (userClinicId ? { OR: [{ clinicId: userClinicId }, { clinicId: null }] } : {})
+      : (userClinicId ? { clinicId: userClinicId } : { clinicId: '__NO_CLINIC__' })
 
     let branches = await prisma.branch.findMany({
       where: whereClause,
@@ -200,7 +200,7 @@ const getPractitioners = async (req, res, next) => {
 
     const whereClause = (userRole === 'SUPER_ADMIN' && !userClinicId)
       ? {}
-      : (userClinicId ? { OR: [{ clinicId: userClinicId }, { clinicId: null }] } : {})
+      : (userClinicId ? { clinicId: userClinicId } : { clinicId: '__NO_CLINIC__' })
 
     let practitioners = await prisma.practitioner.findMany({
       where: whereClause,
@@ -1059,7 +1059,7 @@ const getAppointments = async (req, res, next) => {
 
     const whereClause = (userRole === 'SUPER_ADMIN' && !userClinicId)
       ? {}
-      : (userClinicId ? { OR: [{ clinicId: userClinicId }, { clinicId: null }] } : {})
+      : (userClinicId ? { clinicId: userClinicId } : { clinicId: '__NO_CLINIC__' })
 
     let appointments = await prisma.appointment.findMany({
       where: whereClause,
@@ -1289,7 +1289,7 @@ const getPatients = async (req, res, next) => {
 
     let whereClause = (userRole === 'SUPER_ADMIN' && !userClinicId)
       ? {}
-      : (userClinicId ? { OR: [{ clinicId: userClinicId }, { clinicId: null }] } : {})
+      : (userClinicId ? { clinicId: userClinicId } : { clinicId: '__NO_CLINIC__' })
 
     let patients = await prisma.patient.findMany({
       where: whereClause,
@@ -1435,8 +1435,18 @@ const createPatient = async (req, res, next) => {
 
     const userClinicId = await getClinicIdFromReq(req)
 
+    // Generate collision-proof unique displayId (safe even after deletions)
     const count = await prisma.patient.count().catch(() => 0)
-    const displayId = `CLI-${String(count + 1).padStart(6, '0')}`
+    let nextNum = count + 1
+    let displayId = `CLI-${String(nextNum).padStart(6, '0')}`
+    while (await prisma.patient.findUnique({ where: { displayId }, select: { id: true } }).catch(() => null)) {
+      nextNum += 1
+      displayId = `CLI-${String(nextNum).padStart(6, '0')}`
+    }
+
+    const alertsStr = alerts
+      ? (typeof alerts === 'string' ? alerts : (Array.isArray(alerts) ? alerts.join(', ') : JSON.stringify(alerts)))
+      : null
 
     const cleanData = {
       displayId,
@@ -1465,21 +1475,22 @@ const createPatient = async (req, res, next) => {
       status: status || 'Active',
       tags: tags || [],
       diagnosis: diagnosis || null,
-      alerts: alerts ? (typeof alerts === 'string' ? alerts : (Array.isArray(alerts) ? alerts.join(', ') : JSON.stringify(alerts))) : null,
+      alerts: alertsStr ? alertsStr.slice(0, 191) : null,
       notes: JSON.stringify(otherFields)
     }
 
-    // Automatically create a PATIENT User account with a secure auto-generated password
-    // Staff NEVER set client passwords — a portal invitation is sent instead
+    // Automatically create/link a PATIENT User account using provided password (or random fallback if omitted)
     if (cleanData.email) {
       try {
         const normalizedEmail = cleanData.email.toLowerCase().trim()
         let existingUser = await prisma.user.findUnique({
           where: { email: normalizedEmail }
         })
-        // Generate a cryptographically secure random password (staff cannot see it)
-        const autoPassword = crypto.randomBytes(16).toString('hex') // 32-char hex string
-        const hashedPassword = await bcrypt.hash(autoPassword, 10)
+        const hasCustomPassword = Boolean(password && String(password).trim().length > 0)
+        const rawPassword = hasCustomPassword
+          ? String(password).trim()
+          : crypto.randomBytes(16).toString('hex')
+        const hashedPassword = await bcrypt.hash(rawPassword, 10)
         if (!existingUser) {
           existingUser = await prisma.user.create({
             data: {
@@ -1493,9 +1504,23 @@ const createPatient = async (req, res, next) => {
                 : { portalInvitePending: Boolean(req.body.sendPortalInvite) }
             }
           })
+        } else if (hasCustomPassword && existingUser.role === 'PATIENT') {
+          existingUser = await prisma.user.update({
+            where: { id: existingUser.id },
+            data: {
+              passwordHash: hashedPassword,
+              status: 'ACTIVE'
+            }
+          })
         }
-        if (existingUser) {
-          cleanData.userId = existingUser.id
+        if (existingUser && existingUser.role === 'PATIENT') {
+          const alreadyLinked = await prisma.patient.findUnique({
+            where: { userId: existingUser.id },
+            select: { id: true }
+          }).catch(() => null)
+          if (!alreadyLinked) {
+            cleanData.userId = existingUser.id
+          }
         }
       } catch (userErr) {
         console.warn('Notice creating patient login user:', userErr.message)
@@ -1579,7 +1604,7 @@ const updatePatient = async (req, res, next) => {
     }
     cleanData.notes = JSON.stringify(mergedExtra)
 
-    // Also update associated user account if exists
+    // Also update or create associated user account
     if (existing.userId) {
       try {
         const userUpdate = {}
@@ -1587,8 +1612,8 @@ const updatePatient = async (req, res, next) => {
         if (cleanData.email) userUpdate.email = cleanData.email.toLowerCase().trim()
         if (cleanData.phone) userUpdate.phone = cleanData.phone
         if (password && String(password).trim().length > 0) {
-          const bcrypt = require('bcryptjs')
           userUpdate.passwordHash = await bcrypt.hash(String(password).trim(), 10)
+          userUpdate.status = 'ACTIVE'
         }
         userUpdate.profileData = mergedExtra
         await prisma.user.update({
@@ -1597,6 +1622,36 @@ const updatePatient = async (req, res, next) => {
         }).catch(() => null)
       } catch (userErr) {
         console.warn('Notice updating linked user:', userErr.message)
+      }
+    } else if (password && String(password).trim().length > 0 && (cleanData.email || existing.email)) {
+      try {
+        const normalizedEmail = (cleanData.email || existing.email).toLowerCase().trim()
+        const hashedPassword = await bcrypt.hash(String(password).trim(), 10)
+        const userClinicId = existing.clinicId || await getClinicIdFromReq(req)
+        let linkedUser = await prisma.user.findUnique({ where: { email: normalizedEmail } })
+        if (!linkedUser) {
+          linkedUser = await prisma.user.create({
+            data: {
+              name: cleanData.fullName || existing.fullName || 'Client',
+              email: normalizedEmail,
+              phone: cleanData.phone || existing.phone || null,
+              passwordHash: hashedPassword,
+              role: 'PATIENT',
+              status: 'ACTIVE',
+              profileData: userClinicId ? { clinicId: userClinicId, ...mergedExtra } : mergedExtra
+            }
+          })
+        } else if (linkedUser.role === 'PATIENT') {
+          linkedUser = await prisma.user.update({
+            where: { id: linkedUser.id },
+            data: { passwordHash: hashedPassword, status: 'ACTIVE' }
+          })
+        }
+        if (linkedUser) {
+          cleanData.userId = linkedUser.id
+        }
+      } catch (userErr) {
+        console.warn('Notice creating linked user on update:', userErr.message)
       }
     }
 
@@ -2515,7 +2570,7 @@ const getReports = async (req, res, next) => {
       : (userClinicId ? { clinicId: userClinicId } : { clinicId: '__NO_CLINIC__' })
 
     // Fetch live data from MySQL tables via Prisma with strict Multi-Tenant isolation
-    const [appointments, invoices, payments, patients, waitlists, branches, practitioners] = await Promise.all([
+    const [appointments, invoices, payments, patients, waitlists, branches, practitioners, consultationNotes] = await Promise.all([
       prisma.appointment.findMany({ where: tenantFilter, orderBy: { createdAt: 'desc' } }).catch(() => []),
       prisma.invoice.findMany({ where: tenantFilter, orderBy: { createdAt: 'desc' } }).catch(() => []),
       prisma.payment.findMany({ where: tenantFilter, orderBy: { createdAt: 'desc' } }).catch(() => []),
@@ -2523,6 +2578,7 @@ const getReports = async (req, res, next) => {
       prisma.waitlist.findMany({ where: tenantFilter, orderBy: { createdAt: 'desc' } }).catch(() => []),
       prisma.branch.findMany({ where: tenantFilter }).catch(() => []),
       prisma.practitioner.findMany({ where: tenantFilter }).catch(() => []),
+      prisma.consultationNote.findMany({ where: tenantFilter, orderBy: { createdAt: 'desc' } }).catch(() => []),
     ])
 
     // Filter appointments by date range, practitioner, location if provided
@@ -2782,6 +2838,33 @@ const getReports = async (req, res, next) => {
         break
       }
 
+      case 'consultation_notes': {
+        const rows = (consultationNotes || []).map(c => {
+          let summary = c.notes || ''
+          if (!summary && c.soap) {
+            try {
+              const parsedSoap = typeof c.soap === 'string' ? JSON.parse(c.soap) : c.soap
+              summary = `S: ${parsedSoap.subjective || ''} | O: ${parsedSoap.objective || ''}`
+            } catch (_) {
+              summary = String(c.soap)
+            }
+          }
+          return {
+            date: c.date ? normalizeToIsoDate(c.date) : (normalizeToIsoDate(c.createdAt) || 'Today'),
+            patient: c.patientName || 'Unknown Patient',
+            practitioner: c.practitionerName || 'Dr. Sarah Jenkins',
+            profession: c.profession || 'Physiotherapist',
+            status: c.status || 'Draft',
+            summary: (summary && summary.trim()) ? summary.slice(0, 120) : 'Clinical consultation recorded'
+          }
+        })
+        dynamicTable = {
+          headers: ['Date', 'Patient Name', 'Practitioner', 'Profession', 'Status', 'Notes Summary'],
+          rows
+        }
+        break
+      }
+
       case 'exec_dashboard':
         dynamicTable = {
           headers: ['Metric Name', 'Current Value', 'Status'],
@@ -2970,15 +3053,20 @@ const getDocuments = async (req, res, next) => {
         orderBy: { createdAt: 'desc' }
       }).catch(() => [])
     } else if (userClinicId) {
-      // Query documents matching clinicId OR patients belonging to this clinic
+      // Query documents strictly belonging to this clinic (or patients of this clinic when clinicId is null)
+      const clinicPatients = await prisma.patient.findMany({
+        where: { clinicId: userClinicId },
+        select: { id: true }
+      }).catch(() => [])
+      const clinicPatientIds = new Set(clinicPatients.map(p => p.id))
+
       const allDocs = await prisma.document.findMany({
         orderBy: { createdAt: 'desc' }
       }).catch(() => [])
 
       documents = allDocs.filter(d => {
-        if (d.clinicId && d.clinicId === userClinicId) return true
-        if (!d.clinicId && d.patientId) return true
-        return false
+        if (d.clinicId) return d.clinicId === userClinicId
+        return Boolean(d.patientId && clinicPatientIds.has(d.patientId))
       })
     }
 
@@ -3418,28 +3506,16 @@ const updateProfile = async (req, res, next) => {
 // Clinic Admin: Get Clinic Details
 const getClinicDetails = async (req, res, next) => {
   try {
-    let clinic = await prisma.clinic.findFirst()
+    const clinicId = await getClinicIdFromReq(req)
+    let clinic = clinicId
+      ? await prisma.clinic.findUnique({ where: { id: clinicId } }).catch(() => null)
+      : null
+    if (!clinic) {
+      clinic = await prisma.clinic.findFirst()
+    }
 
     if (!clinic) {
-      clinic = await prisma.clinic.create({
-        data: {
-          displayId: 'CLN-000001',
-          name: 'CEO Therapy',
-          email: 'contact@ceotherapy.com.au',
-          website: 'www.ceotherapy.com.au',
-          country: 'Australia',
-          logoUrl: null,
-          featureFlags: {
-            workspaceUrl: 'ceo-physio.splose.com',
-            patientTerminology: 'Client',
-            currencyCode: 'AUD',
-            currencySymbol: 'A$',
-            defaultComms: 'SMS & Email',
-            taxLabel: 'ABN',
-            applyToExisting: false
-          }
-        }
-      })
+      return res.json({ success: true, data: null })
     }
 
     res.json({ success: true, data: clinic })
@@ -3451,12 +3527,20 @@ const getClinicDetails = async (req, res, next) => {
 // Clinic Admin: Update Clinic Details
 const updateClinicDetails = async (req, res, next) => {
   try {
-    let clinic = await prisma.clinic.findFirst()
+    const clinicId = await getClinicIdFromReq(req)
+    let clinic = clinicId
+      ? await prisma.clinic.findUnique({ where: { id: clinicId } }).catch(() => null)
+      : null
+    if (!clinic) {
+      clinic = await prisma.clinic.findFirst()
+    }
+
     const { 
       businessName, workspaceUrl, website, businessEmail, logoUrl,
       patientTerminology, currencyCode, country, currencySymbol,
       defaultComms, taxLabel, applyToExisting,
-      address, phone, bankName, bsb, accountNumber, abn
+      address, phone, bankName, bsb, accountNumber, abn,
+      brandColor, operatingHours
     } = req.body
 
     const existingFlags = (clinic?.featureFlags && typeof clinic.featureFlags === 'object') ? clinic.featureFlags : {}
@@ -3483,7 +3567,9 @@ const updateClinicDetails = async (req, res, next) => {
         ...(accountNumber !== undefined && { accountNumber }),
         ...(abn !== undefined && { abn }),
         ...(address !== undefined && { address }),
-        ...(phone !== undefined && { phone })
+        ...(phone !== undefined && { phone }),
+        ...(brandColor !== undefined && { brandColor }),
+        ...(operatingHours !== undefined && { operatingHours })
       }
     }
 
@@ -3530,11 +3616,11 @@ const getAdmins = async (req, res, next) => {
     })
 
     // Multi-Tenant Isolation: Non-SUPER_ADMIN only sees admins belonging strictly to their clinic
-    if (userRole !== 'SUPER_ADMIN' && userClinicId) {
+    if (userRole !== 'SUPER_ADMIN') {
       users = users.filter(u => {
         if (u.role === 'SUPER_ADMIN') return false
         const uClinicId = u.profileData && typeof u.profileData === 'object' ? u.profileData.clinicId : null
-        return uClinicId === userClinicId || u.id === req.user?.id || u.email === req.user?.email
+        return (userClinicId && uClinicId === userClinicId) || u.id === req.user?.id || u.email === req.user?.email
       })
     }
 
@@ -4143,7 +4229,7 @@ const getSettingsTemplates = async (req, res, next) => {
 
     const whereClause = (userRole === 'SUPER_ADMIN' && !userClinicId)
       ? {}
-      : (userClinicId ? { OR: [{ clinicId: userClinicId }, { clinicId: null }] } : { clinicId: null })
+      : (userClinicId ? { clinicId: userClinicId } : { clinicId: '__NO_CLINIC__' })
 
     let forms = await prisma.formTemplate.findMany({ where: whereClause, orderBy: { createdAt: 'desc' } }).catch(() => [])
     let letters = await prisma.letterTemplate.findMany({ where: whereClause, orderBy: { createdAt: 'desc' } }).catch(() => [])
@@ -4151,7 +4237,7 @@ const getSettingsTemplates = async (req, res, next) => {
 
     const clinic = userClinicId
       ? await prisma.clinic.findUnique({ where: { id: userClinicId }, select: { featureFlags: true } }).catch(() => null)
-      : await prisma.clinic.findFirst({ select: { featureFlags: true } }).catch(() => null)
+      : ((userRole === 'SUPER_ADMIN') ? await prisma.clinic.findFirst({ select: { featureFlags: true } }).catch(() => null) : null)
 
     let invoiceTemplates = DEFAULT_INVOICE_TEMPLATES
     if (clinic && clinic.featureFlags && typeof clinic.featureFlags === 'object' && clinic.featureFlags.invoiceTemplates) {
@@ -4744,7 +4830,9 @@ const getCommunications = async (req, res, next) => {
     const userClinicId = await getClinicIdFromReq(req)
 
     let whereClause = {}
-    if (userRole !== 'SUPER_ADMIN' && userClinicId) {
+    if (userRole !== 'SUPER_ADMIN') {
+      whereClause.clinicId = userClinicId || '__NO_CLINIC__'
+    } else if (userClinicId) {
       whereClause.clinicId = userClinicId
     }
     if (patientId) {
@@ -4767,81 +4855,6 @@ const getCommunications = async (req, res, next) => {
       }
     } catch (dbErr) {
       console.warn('Communications query notice:', dbErr.message)
-    }
-
-    // Auto-seed default realistic logs for new client if empty
-    if (records.length === 0 && patientId) {
-      try {
-        const patient = await prisma.patient.findUnique({ where: { id: patientId } }).catch(() => null)
-        const recipientPhone = patient?.phone || '+61 400 123 456'
-        const recipientEmail = patient?.email || 'patient@example.com'
-        const clientName = patient?.fullName || patient?.name || 'Client'
-        const now = new Date()
-
-        const defaultLogs = [
-          {
-            id: `comm_seed_${Date.now()}_1`,
-            clinicId: userClinicId || null,
-            patientId: patientId,
-            patientName: clientName,
-            channel: 'SMS',
-            direction: 'Outbound',
-            sender: 'Zealth Automated System',
-            recipient: recipientPhone,
-            subject: 'Appointment Reminder Confirmation',
-            message: `Hi ${clientName.split(' ')[0]}, reminder of your Physiotherapy consultation session tomorrow with Dr. Sarah Jenkins.`,
-            status: 'Delivered',
-            date: new Date(now.getTime() - 2 * 60 * 60 * 1000).toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true })
-          },
-          {
-            id: `comm_seed_${Date.now()}_2`,
-            clinicId: userClinicId || null,
-            patientId: patientId,
-            patientName: clientName,
-            channel: 'Email',
-            direction: 'Outbound',
-            sender: 'Dr. Sarah Jenkins',
-            recipient: recipientEmail,
-            subject: 'Initial Clinical Assessment & Treatment Plan Copy',
-            message: 'Please find attached the formal clinical notes, assessment report, and home rehabilitation exercise routine.',
-            status: 'Opened',
-            date: new Date(now.getTime() - 24 * 60 * 60 * 1000).toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true })
-          },
-          {
-            id: `comm_seed_${Date.now()}_3`,
-            clinicId: userClinicId || null,
-            patientId: patientId,
-            patientName: clientName,
-            channel: 'Phone Call',
-            direction: 'Outbound',
-            sender: 'Reception Desk',
-            recipient: recipientPhone,
-            subject: 'Follow-up Call re Treatment Progress',
-            message: 'Spoke with client. Confirmed symptoms are subsiding and scheduled next review appointment.',
-            status: 'Completed',
-            date: new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000).toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true })
-          }
-        ]
-
-        for (const item of defaultLogs) {
-          try {
-            if (prisma.clientCommunication) {
-              const saved = await prisma.clientCommunication.create({ data: item })
-              records.push(saved)
-            } else {
-              await prisma.$executeRawUnsafe(`
-                INSERT INTO \`client_communications\` (\`id\`, \`clinicId\`, \`patientId\`, \`patientName\`, \`channel\`, \`direction\`, \`sender\`, \`recipient\`, \`subject\`, \`message\`, \`status\`, \`date\`, \`createdAt\`, \`updatedAt\`)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
-              `, item.id, item.clinicId, item.patientId, item.patientName, item.channel, item.direction, item.sender, item.recipient, item.subject, item.message, item.status, item.date)
-              records.push(item)
-            }
-          } catch (seedErr) {
-            console.warn('Seed communication notice:', seedErr.message)
-          }
-        }
-      } catch (err) {
-        console.warn('Auto-seed error:', err.message)
-      }
     }
 
     if (search && search.trim()) {

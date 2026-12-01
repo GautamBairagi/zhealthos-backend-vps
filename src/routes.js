@@ -21,6 +21,7 @@ router.get('/health', (req, res) => {
 })
 
 const authenticate = require('./middlewares/auth.middleware')
+const authorize = require('./middlewares/role.middleware')
 const superAdminController = require('./modules/super-admin/super-admin.controller')
 
 // Mount modules
@@ -41,9 +42,9 @@ router.delete('/message-board/:id', authenticate, superAdminController.deleteMes
 
 // Master Subscription Plans (public read & dynamic CRUD for landing page and admin)
 router.get('/subscription-plans', superAdminController.getSubscriptionPlans)
-router.post('/subscription-plans', superAdminController.createSubscriptionPlan)
-router.put('/subscription-plans/:id', superAdminController.updateSubscriptionPlan)
-router.delete('/subscription-plans/:id', superAdminController.deleteSubscriptionPlan)
+router.post('/subscription-plans', authenticate, authorize('SUPER_ADMIN'), superAdminController.createSubscriptionPlan)
+router.put('/subscription-plans/:id', authenticate, authorize('SUPER_ADMIN'), superAdminController.updateSubscriptionPlan)
+router.delete('/subscription-plans/:id', authenticate, authorize('SUPER_ADMIN'), superAdminController.deleteSubscriptionPlan)
 
 module.exports = router
 

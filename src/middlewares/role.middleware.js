@@ -23,11 +23,6 @@ const authorize = (...allowedRoles) => {
       return next()
     }
 
-    // Allow GET read access for common clinic metadata and resources across user dashboards
-    if (req.method === 'GET') {
-      return next()
-    }
-
     if (!normalizedAllowed.includes(userRole)) {
       return res.status(403).json({
         success: false,

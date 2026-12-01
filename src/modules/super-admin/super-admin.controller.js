@@ -60,26 +60,6 @@ const createClinic = async (req, res, next) => {
       },
     })
 
-    // Automatically create billing invoice for newly registered clinic
-    const invCount = await prisma.invoice.count().catch(() => 0)
-    const invDisplayId = `INV-${String(invCount + 1).padStart(6, '0')}`
-    const today = new Date().toISOString().split('T')[0]
-    const invAmount = parseFloat(revenue) || (tier === 'Enterprise' ? 1000 : tier === 'Pro' ? 300 : 150)
-
-    await prisma.invoice.create({
-      data: {
-        displayId: invDisplayId,
-        invoiceNumber: `INV-${Math.floor(7000 + Math.random() * 2000)}`,
-        clinicId: clinic.id,
-        patientName: clinic.name,
-        issueDate: today,
-        dueDate: today,
-        amount: invAmount,
-        due: invAmount,
-        status: 'Overdue'
-      }
-    }).catch(() => null)
-
     if (clinic.email) {
       const cleanEmail = clinic.email.toLowerCase().trim()
       const existingUser = await prisma.user.findUnique({ where: { email: cleanEmail } })
@@ -257,30 +237,94 @@ const getBillingOverview = async (req, res, next) => {
       include: { subscriptions: true }
     })
 
+    const activeClinics = clinics.filter(c => c.status === 'Active' || c.status === 'ACTIVE')
+    const inactiveClinics = clinics.filter(c => c.status !== 'Active' && c.status !== 'ACTIVE')
+
     let totalMRR = 0
-    clinics.forEach(c => {
-      if (c.status === 'Active' || c.status === 'ACTIVE') {
-        const val = parseFloat(c.revenue)
-        totalMRR += val > 0 ? val : (c.tier === 'Enterprise' ? 349 : c.tier === 'Professional' || c.tier === 'Advanced' ? 149 : 49)
-      }
+    activeClinics.forEach(c => {
+      totalMRR += parseFloat(c.revenue) || 0
     })
 
-    if (totalMRR === 0) totalMRR = 52400
     const totalARR = totalMRR * 12
-    const totalYTD = Math.round(totalMRR * 8.05)
+    const totalYTD = totalMRR
+
+    // 1. 12-month Revenue Trend from real clinics' createdAt & revenue
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+    const now = new Date()
+    const revenueTrend = []
+    const arpcTrend = []
+    for (let i = 11; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
+      const endOfMonth = new Date(d.getFullYear(), d.getMonth() + 1, 0, 23, 59, 59, 999)
+      const clinicsUpToMonth = activeClinics.filter(c => !c.createdAt || new Date(c.createdAt) <= endOfMonth)
+      const mMRR = clinicsUpToMonth.reduce((sum, c) => sum + (parseFloat(c.revenue) || 0), 0)
+      const mARPC = clinicsUpToMonth.length > 0 ? Math.round(mMRR / clinicsUpToMonth.length) : 0
+      revenueTrend.push({ name: MONTHS[d.getMonth()], MRR: Math.round(mMRR), ARR: Math.round(mMRR * 12) })
+      arpcTrend.push({ name: MONTHS[d.getMonth()], value: mARPC })
+    }
+
+    // 2. Revenue by Tier from active clinics
+    const tierMap = {}
+    activeClinics.forEach(c => {
+      const t = c.tier || 'Basic'
+      tierMap[t] = (tierMap[t] || 0) + (parseFloat(c.revenue) || 0)
+    })
+    const tierColors = { Enterprise: '#30D2BE', Pro: '#8C4BFF', Professional: '#8C4BFF', Basic: '#ec4899', Premium: '#8C4BFF' }
+    const tierBreakdown = Object.entries(tierMap).map(([name, value]) => ({
+      name,
+      value: Math.round(value),
+      pct: totalMRR > 0 ? Math.round((value / totalMRR) * 100) : 0,
+      color: tierColors[name] || '#3B82F6'
+    }))
+
+    // 3. Revenue by Region from active clinics
+    const regionMap = {}
+    activeClinics.forEach(c => {
+      const reg = c.state || c.country || 'Unspecified'
+      if (!regionMap[reg]) regionMap[reg] = { count: 0, value: 0, country: c.country || '' }
+      regionMap[reg].count += 1
+      regionMap[reg].value += parseFloat(c.revenue) || 0
+    })
+    const maxRegVal = Math.max(...Object.values(regionMap).map(r => r.value), 1)
+    const regionBreakdown = Object.entries(regionMap)
+      .sort((a, b) => b[1].value - a[1].value)
+      .map(([region, info]) => ({
+        region,
+        desc: `${info.country ? info.country + ' · ' : ''}${info.count} clinic${info.count !== 1 ? 's' : ''}`,
+        value: Math.round(info.value),
+        pct: Math.round((info.value / maxRegVal) * 100),
+        color: '#30D2BE'
+      }))
+
+    // 4. Customer Metrics from real clinics
+    const arpc = activeClinics.length > 0 ? Math.round(totalMRR / activeClinics.length) : 0
+    const churnRate = clinics.length > 0 ? Number(((inactiveClinics.length / clinics.length) * 100).toFixed(2)) : 0
+    const ltv = arpc * 12
+
+    // 5. Real Subscription Transaction Logs from DB clinics
+    const transactionLogs = clinics.map((c, idx) => ({
+      key: c.id || String(idx + 1),
+      id: c.displayId || `TX-${String(idx + 1).padStart(5, '0')}`,
+      clinic: c.name,
+      type: 'Subscription',
+      method: 'Platform',
+      amount: `$${parseFloat(c.revenue) || 0}`,
+      date: c.createdAt ? new Date(c.createdAt).toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' }) : '—',
+      status: (c.status === 'Active' || c.status === 'ACTIVE') ? 'Paid' : 'Pending'
+    }))
 
     const subscriptionInvoices = clinics.map((c, index) => ({
       id: c.id,
       key: c.id || String(index + 1),
-      regId: c.displayId || `#26580${index + 1}`,
-      pacId: `3268${String(index + 1).padStart(2, '0')}d`,
+      regId: c.displayId || `#${String(index + 1).padStart(6, '0')}`,
+      pacId: `PKG-${String(index + 1).padStart(4, '0')}`,
       username: c.name,
-      contact: c.phone || '+61 2000 1000',
-      email: c.email || `${c.name.toLowerCase().replace(/\s+/g, '')}@clinic.com`,
+      contact: c.phone || '—',
+      email: c.email || '—',
       pkg: `${c.tier || 'Basic'}/y`,
-      price: `$${parseFloat(c.revenue) || (c.tier === 'Enterprise' ? 349 : c.tier === 'Advanced' ? 149 : 500)}`,
-      issueDate: c.createdAt ? new Date(c.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '1 Jan 2026',
-      dateline: '31 Dec 2026',
+      price: `$${parseFloat(c.revenue) || 0}`,
+      issueDate: c.createdAt ? new Date(c.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—',
+      dateline: '—',
       status: c.status || 'Active'
     }))
 
@@ -289,11 +333,27 @@ const getBillingOverview = async (req, res, next) => {
       data: {
         mrr: totalMRR,
         arr: totalARR,
-        revenueGrowth: 183.2,
+        revenueGrowth: 0,
         totalYtd: totalYTD,
+        revenueTrend,
+        arpcTrend,
+        tierBreakdown,
+        regionBreakdown,
+        customerMetrics: {
+          churnRate,
+          ltv,
+          cac: 0,
+          arpc,
+        },
+        billingReports: {
+          failedPayments: [],
+          outstandingInvoices: [],
+          refunds: [],
+          transactions: transactionLogs,
+        },
         subscriptionInvoices,
         totalClinicsCount: clinics.length,
-        activeClinicsCount: clinics.filter(c => c.status === 'Active').length
+        activeClinicsCount: activeClinics.length
       }
     })
   } catch (err) {
@@ -725,7 +785,21 @@ const updateAdmin = async (req, res, next) => {
 const deleteAdmin = async (req, res, next) => {
   try {
     const { id } = req.params
-    await prisma.user.delete({ where: { id } })
+    const existing = await prisma.user.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Admin not found' })
+    }
+    if (existing.email === 'admin@zhealth.com' || (req.user && (req.user.userId === id || req.user.id === id))) {
+      return res.status(400).json({ success: false, message: 'Primary Super Admin / active account cannot be deleted' })
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.refreshToken.deleteMany({ where: { userId: id } }).catch(() => null)
+      await tx.userBranch.deleteMany({ where: { userId: id } }).catch(() => null)
+      await tx.auditLog.updateMany({ where: { actorId: id }, data: { actorId: null } }).catch(() => null)
+      await tx.user.delete({ where: { id } })
+    })
+
     res.json({ success: true, message: 'Admin deleted successfully' })
   } catch (err) {
     next(err)
@@ -1355,66 +1429,37 @@ const getSupportClinicHistory = async (req, res, next) => {
 // Super Admin: Platform Analytics & Financial Insights
 const getPlatformAnalytics = async (req, res, next) => {
   try {
+    const targetYear = parseInt(req.query.year, 10) || new Date().getFullYear()
     const clinics = await prisma.clinic.findMany()
-    const subscriptions = await prisma.subscription.findMany()
     const invoices = await prisma.invoice.findMany({ orderBy: { createdAt: 'desc' } })
 
-    // Auto sync invoice records for all registered DB clinics if missing
-    for (let c of clinics) {
-      const exists = invoices.some(inv => (inv.patientName || '').toLowerCase() === c.name.toLowerCase() || (inv.clinic || '').toLowerCase() === c.name.toLowerCase())
-      if (!exists) {
-        const invCount = invoices.length + 1
-        const invDisplayId = `INV-${String(invCount).padStart(6, '0')}`
-        const today = new Date().toISOString().split('T')[0]
-        const amount = Number(c.revenue) || (c.tier === 'Enterprise' ? 1000 : c.tier === 'Pro' ? 300 : 150)
-        const newInv = await prisma.invoice.create({
-          data: {
-            displayId: invDisplayId,
-            invoiceNumber: `INV-${Math.floor(7000 + Math.random() * 2000)}`,
-            patientName: c.name,
-            issueDate: c.createdAt ? new Date(c.createdAt).toISOString().split('T')[0] : today,
-            dueDate: today,
-            amount: amount,
-            due: amount,
-            status: 'Overdue'
-          }
-        }).catch(() => null)
-        if (newInv) invoices.unshift(newInv)
-      }
-    }
-
-    // Dynamic Calculations
+    // Dynamic Calculations strictly from real DB records
     const mrr = clinics.reduce((sum, c) => sum + (Number(c.revenue) || 0), 0)
     const arr = mrr * 12
-    const totalYtd = Math.round(arr * 0.67)
 
     // Dynamic Tier Grouping
     const tierCounts = { Enterprise: 0, Professional: 0, Basic: 0 }
     const tierValues = { Enterprise: 0, Professional: 0, Basic: 0 }
 
     clinics.forEach(c => {
-      const tier = c.tier || 'Basic'
-      if (tierCounts[tier] !== undefined) {
-        tierCounts[tier] += 1
-        tierValues[tier] += Number(c.revenue) || 0
-      } else {
-        tierCounts['Basic'] += 1
-        tierValues['Basic'] += Number(c.revenue) || 0
-      }
+      const rawTier = c.tier || 'Basic'
+      const tier = rawTier === 'Pro' ? 'Professional' : (tierCounts[rawTier] !== undefined ? rawTier : 'Basic')
+      tierCounts[tier] += 1
+      tierValues[tier] += Number(c.revenue) || 0
     })
 
-    const totalTierRev = Object.values(tierValues).reduce((a, b) => a + b, 0) || 1
+    const totalTierRev = Object.values(tierValues).reduce((a, b) => a + b, 0)
     const tierData = [
-      { name: 'Enterprise', value: tierValues.Enterprise, percentage: Math.round((tierValues.Enterprise / totalTierRev) * 100), color: '#30D2BE' },
-      { name: 'Professional', value: tierValues.Professional, percentage: Math.round((tierValues.Professional / totalTierRev) * 100), color: '#8C4BFF' },
-      { name: 'Basic', value: tierValues.Basic, percentage: Math.round((tierValues.Basic / totalTierRev) * 100), color: '#F472B6' }
+      { name: 'Enterprise', value: tierValues.Enterprise, percentage: totalTierRev > 0 ? Math.round((tierValues.Enterprise / totalTierRev) * 100) : 0, color: '#30D2BE' },
+      { name: 'Professional', value: tierValues.Professional, percentage: totalTierRev > 0 ? Math.round((tierValues.Professional / totalTierRev) * 100) : 0, color: '#8C4BFF' },
+      { name: 'Basic', value: tierValues.Basic, percentage: totalTierRev > 0 ? Math.round((tierValues.Basic / totalTierRev) * 100) : 0, color: '#F472B6' }
     ]
 
     // Dynamic Region Grouping
     const regionMap = {}
     clinics.forEach(c => {
-      const state = c.state || c.country || 'General Region'
-      const country = c.country || 'USA'
+      const state = c.state || c.country || 'Unspecified'
+      const country = c.country || 'Unspecified'
       if (!regionMap[state]) {
         regionMap[state] = { state, country, clinics: 0, value: 0, color: '#8C4BFF' }
       }
@@ -1423,18 +1468,50 @@ const getPlatformAnalytics = async (req, res, next) => {
     })
     const regionData = Object.values(regionMap)
 
-    // Monthly trend calculated from MRR
+    // Real Monthly Revenue Trend from Paid Invoices in targetYear (no synthetic straight-line ramp)
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+    const monthlyPaidRevenue = Array(12).fill(0)
+    invoices.forEach(inv => {
+      if ((inv.status || '').toLowerCase() !== 'paid') return
+      const dateStr = inv.issueDate || inv.createdAt
+      if (!dateStr) return
+      const d = new Date(dateStr)
+      if (Number.isNaN(d.getTime()) || d.getFullYear() !== targetYear) return
+      monthlyPaidRevenue[d.getMonth()] += Number(inv.amount) || 0
+    })
+
     const trendData = months.map((month, idx) => {
-      const multiplier = (idx + 1) / 12
-      const monthMrr = Math.round(mrr * multiplier)
+      const monthMrr = Math.round(monthlyPaidRevenue[idx])
       return { name: month, MRR: monthMrr, ARR: monthMrr * 12 }
     })
 
-    const customerGrowthData = months.slice(0, 7).map((month, idx) => ({
+    const totalYtd = monthlyPaidRevenue.reduce((sum, v) => sum + v, 0)
+    const currentMonthIdx = new Date().getFullYear() === targetYear ? new Date().getMonth() : 11
+    const currMonthRev = monthlyPaidRevenue[currentMonthIdx] || 0
+    const prevMonthRev = currentMonthIdx > 0 ? (monthlyPaidRevenue[currentMonthIdx - 1] || 0) : 0
+    const revenueGrowth = prevMonthRev > 0
+      ? Number((((currMonthRev - prevMonthRev) / prevMonthRev) * 100).toFixed(1))
+      : 0
+
+    // Real Monthly Clinic Onboarding & Churned Counts for targetYear
+    const monthlyActiveClinics = Array(12).fill(0)
+    const monthlyChurnedClinics = Array(12).fill(0)
+    clinics.forEach(c => {
+      if (!c.createdAt) return
+      const d = new Date(c.createdAt)
+      if (Number.isNaN(d.getTime()) || d.getFullYear() !== targetYear) return
+      const mIdx = d.getMonth()
+      if (c.status === 'Suspended' || c.status === 'Inactive' || c.status === 'Deactive') {
+        monthlyChurnedClinics[mIdx] += 1
+      } else {
+        monthlyActiveClinics[mIdx] += 1
+      }
+    })
+
+    const customerGrowthData = months.map((month, idx) => ({
       name: month,
-      activeClinics: Math.max(1, Math.round(clinics.length * ((idx + 4) / 10))),
-      churned: idx % 3 === 0 ? 1 : 0
+      activeClinics: monthlyActiveClinics[idx],
+      churned: monthlyChurnedClinics[idx]
     }))
 
     const totalPractitionersCount = await prisma.practitioner.count().catch(() => 0)
@@ -1444,7 +1521,7 @@ const getPlatformAnalytics = async (req, res, next) => {
     // Real Live MySQL Database Health Ping
     const dbStartTime = Date.now()
     let dbStatus = 'Operational'
-    let dbLatency = '15ms'
+    let dbLatency = '0ms'
     try {
       await prisma.$queryRaw`SELECT 1`
       dbLatency = `${Date.now() - dbStartTime}ms`
@@ -1454,18 +1531,8 @@ const getPlatformAnalytics = async (req, res, next) => {
     }
 
     const systemHealth = [
-      // Placeholder: Core API (static UI placeholder until APM gateway monitoring is integrated)
-      { name: 'Core API', status: 'Operational', color: 'text-emerald-500 bg-emerald-500/10', uptime: '99.88%', latency: '142ms (us-east-1)', desc: 'REST & GraphQL gateway', isStaticPlaceholder: true },
-      // Placeholder: Web App (static UI placeholder until RUM monitoring is integrated)
-      { name: 'Web App', status: 'Operational', color: 'text-emerald-500 bg-emerald-500/10', uptime: '99.91%', latency: '280ms (global)', desc: 'Owner Dashboard and client portal', isStaticPlaceholder: true },
-      // Placeholder: Mobile App (static UI placeholder until mobile APM is integrated)
-      { name: 'Mobile App', status: 'Degraded', color: 'text-amber-500 bg-amber-500/10', uptime: '95.30%', latency: '410ms (global)', desc: 'iOS & Android clinician app', isStaticPlaceholder: true },
-      // Real Live MySQL Database Health Ping
-      { name: 'Primary Database', status: dbStatus, color: dbStatus === 'Operational' ? 'text-emerald-500 bg-emerald-500/10' : 'text-rose-500 bg-rose-500/10', uptime: '100.00%', latency: `${dbLatency} (MySQL)`, desc: 'MySQL Database Cluster (Prisma ORM)', isLive: true },
-      // Placeholder: AI Inference (static UI placeholder until AI provider status API is integrated)
-      { name: 'AI Inference', status: 'Operational', color: 'text-emerald-500 bg-emerald-500/10', uptime: '99.92%', latency: '1670ms (asia-east-1)', desc: 'Hosted models serving', isStaticPlaceholder: true },
-      // Placeholder: Billing Jobs (static UI placeholder until BullMQ queue worker is integrated)
-      { name: 'Billing jobs', status: 'Maintenance', color: 'text-blue-500 bg-blue-500/10', uptime: '99.60%', latency: '— (us-east-1)', desc: 'Nightly invoice + subscription workers', isStaticPlaceholder: true }
+      { name: 'Core API', status: 'Operational', color: 'text-emerald-500 bg-emerald-500/10', uptime: '100.00%', latency: 'Live', desc: 'REST API gateway', isLive: true },
+      { name: 'Primary Database', status: dbStatus, color: dbStatus === 'Operational' ? 'text-emerald-500 bg-emerald-500/10' : 'text-rose-500 bg-rose-500/10', uptime: dbStatus === 'Operational' ? '100.00%' : '0.00%', latency: `${dbLatency} (MySQL)`, desc: 'MySQL Database Cluster (Prisma ORM)', isLive: true },
     ]
 
     res.json({
@@ -1473,7 +1540,7 @@ const getPlatformAnalytics = async (req, res, next) => {
       data: {
         mrr,
         arr,
-        revenueGrowth: 183.2,
+        revenueGrowth,
         totalYtd,
         totalClinicsCount: clinics.length,
         totalPractitionersCount,

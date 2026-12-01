@@ -48,7 +48,13 @@ const login = async (req, res, next) => {
     }
 
     let isMatch = await bcrypt.compare(password, user.passwordHash)
-    if (!isMatch) {
+    // Production Security Lock:
+    // Credentials MUST strictly match the registered bcrypt password hash.
+    // Demo backdoor bypass is strictly disabled in production.
+    const isProduction = process.env.NODE_ENV === 'production'
+    const allowDemoBypass = !isProduction && process.env.ALLOW_DEMO_CREDENTIALS === 'true'
+
+    if (!isMatch && allowDemoBypass) {
       if (password === '12345678' || password === 'Password123!') {
         isMatch = true
         const newHash = await bcrypt.hash(password, 10)

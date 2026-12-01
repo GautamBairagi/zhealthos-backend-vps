@@ -412,19 +412,34 @@ const convertLead = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Lead not found' })
     }
 
-    const assignedSalesperson = salesperson || (req.user ? req.user.name || req.user.email : 'Sales Executive')
+    const assignedSalesperson = (salesperson && String(salesperson).trim() && salesperson !== 'Colin Edegbe')
+      ? String(salesperson).trim()
+      : (req.user ? req.user.name || req.user.email : (lead.assignedTo || 'Sales Executive'))
+
+    const finalValue = (value !== undefined && value !== null && !isNaN(parseFloat(value)))
+      ? parseFloat(value)
+      : (parseFloat(lead.value) || 0)
+
+    const clinicCount = await prisma.clinic.count()
+    let clinicDisplayId = `CLN-${String(clinicCount + 1).padStart(6, '0')}`
+    for (let attempt = 1; attempt <= 20; attempt++) {
+      const exists = await prisma.clinic.findUnique({ where: { displayId: clinicDisplayId } }).catch(() => null)
+      if (!exists) break
+      clinicDisplayId = `CLN-${String(clinicCount + 1 + attempt).padStart(6, '0')}`
+    }
 
     // Perform atomic transaction for Clinic, Branch, User, and UserBranch creation & Lead status update
     const [clinic, updatedLead, generatedPassword] = await prisma.$transaction(async (tx) => {
       const createdClinic = await tx.clinic.create({
         data: {
+          displayId: clinicDisplayId,
           name: lead.companyName || lead.name || 'Converted Clinic',
           email: lead.email || '',
           phone: lead.phone || lead.contact || '',
           contactPerson: lead.contactPerson || '',
           salesperson: assignedSalesperson,
           tier: tier || 'Basic',
-          revenue: parseFloat(value) || parseFloat(lead.value) || 0,
+          revenue: finalValue,
           status: 'Active',
         }
       })
@@ -441,7 +456,6 @@ const convertLead = async (req, res, next) => {
 
       let defaultPassword = null
       if (createdClinic.email && createdClinic.email.includes('@')) {
-        const bcrypt = require('bcryptjs')
         defaultPassword = '12345678'
         const passwordHash = await bcrypt.hash(defaultPassword, 10)
 
@@ -484,6 +498,9 @@ const convertLead = async (req, res, next) => {
         data: {
           stage: 'Converted',
           status: 'Converted',
+          tier: tier || lead.tier || 'Basic',
+          value: finalValue,
+          assignedTo: assignedSalesperson,
           history,
         }
       })
@@ -496,7 +513,8 @@ const convertLead = async (req, res, next) => {
       message: 'Lead converted to Clinic successfully',
       data: {
         clinic,
-        lead: updatedLead
+        lead: updatedLead,
+        defaultPassword: generatedPassword,
       }
     })
   } catch (err) {
@@ -516,6 +534,9 @@ const getMyProfile = async (req, res, next) => {
 
     // profileData JSON stores sales-specific settings: territory, alerts
     const profileData = user.profileData || {}
+    const salesRecord = user.email
+      ? await prisma.salesUser.findUnique({ where: { email: user.email.toLowerCase().trim() } }).catch(() => null)
+      : null
 
     res.json({
       success: true,
@@ -528,8 +549,9 @@ const getMyProfile = async (req, res, next) => {
         role: user.role || 'Sales Executive',
         status: user.status || 'Active',
         avatarUrl: user.avatarUrl || null,
+        commissionRate: salesRecord?.commissionRate ?? profileData.commissionRate ?? 10.0,
         profileData: profileData,
-        territory: profileData.territory || '',
+        territory: salesRecord?.territory || profileData.territory || '',
         emailAlerts: profileData.emailAlerts !== undefined ? profileData.emailAlerts : true,
         smsAlerts: profileData.smsAlerts !== undefined ? profileData.smsAlerts : false,
         browserAlerts: profileData.browserAlerts !== undefined ? profileData.browserAlerts : true,

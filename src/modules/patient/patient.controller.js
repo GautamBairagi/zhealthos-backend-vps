@@ -873,35 +873,22 @@ const getTreatmentPlans = async (req, res, next) => {
           const pIds = new Set([
             patientObj.id,
             req.user.id,
-            patientObj.fullName,
-            req.user.name,
-            patientObj.email,
-            req.user.email,
-            'mypatinet',
-            '8ccec08e-04e6-42ad-a165-1770dc089acf',
-            'p1'
           ])
 
           allPatients.forEach(p => {
             if (
               p.id === patientObj.id ||
               p.userId === req.user.id ||
-              (p.email && req.user.email && p.email.toLowerCase() === req.user.email.toLowerCase()) ||
-              (p.fullName && (patientObj.fullName || req.user.name) && p.fullName.toLowerCase() === (patientObj.fullName || req.user.name).toLowerCase()) ||
-              (p.fullName && p.fullName.toLowerCase().includes('mypatinet'))
+              (p.email && req.user.email && p.email.toLowerCase() === req.user.email.toLowerCase())
             ) {
               pIds.add(p.id)
-              pIds.add(p.fullName)
             }
           })
 
           const allowedIds = Array.from(pIds).filter(Boolean)
 
           whereClause = {
-            OR: [
-              { patientId: { in: allowedIds } },
-              { patientId: null }
-            ]
+            patientId: { in: allowedIds }
           }
         }
 
@@ -920,58 +907,29 @@ const getTreatmentPlans = async (req, res, next) => {
         const totalExCount = exs.length
         const livePracticePercent = totalExCount > 0 ? Math.round((completedExCount / totalExCount) * 100) : 0
 
-        // If plans is empty, seed a persistent treatment plan in DB
-        if (plans.length === 0 && patientObj) {
-          const defaultGoals = [
-            { id: 'g1', title: 'Target Clinical Goal & Functional Recovery', percent: 40, status: 'Active' },
-            { id: 'g2', title: 'Daily Practice & Stage Milestone Routine', percent: livePracticePercent, status: 'Active' }
-          ]
-
-          const newPlanData = {
-            displayId: 'TP-100293',
-            patientId: patientObj.id,
-            condition: exs[0]?.name ? `Rehabilitation & ${exs[0].name}` : 'Active Clinical Rehabilitation Program',
-            practitioner: 'Dr. Sarah Jenkins (Treating Clinician)',
-            stage: 'Phase 1: Active Rehabilitation & Practice',
-            overallProgress: Math.round((40 + livePracticePercent) / 2),
-            status: 'Active',
-            goals: defaultGoals,
-            timeline: [
-              { id: 't1', label: 'Program Prescribed & Goal Setting', date: 'Today', desc: 'Assigned by clinician via clinic portal.', status: 'Active' },
-              { id: 't2', label: 'Progress Review Milestone', date: 'Expected: 30 Days', desc: 'Clinical progress audit.', status: 'Pending' }
-            ]
+        // Update goals with live practice percent when treatment plans exist
+        plans = plans.map(p => {
+          let updatedGoals = p.goals
+          if (Array.isArray(p.goals)) {
+            updatedGoals = p.goals.map(g => {
+              const titleLower = (g.title || '').toLowerCase()
+              if (titleLower.includes('daily practice') || titleLower.includes('milestone routine') || titleLower.includes('practice') || titleLower.includes('exercise')) {
+                return { ...g, percent: livePracticePercent }
+              }
+              return g
+            })
           }
-
-          try {
-            const createdPlan = await prisma.treatmentPlan.create({ data: newPlanData })
-            plans = [createdPlan]
-          } catch (createErr) {
-            plans = [{ id: `tp_auto_${Date.now()}`, ...newPlanData }]
+          let overall = p.overallProgress
+          if (Array.isArray(updatedGoals) && updatedGoals.length > 0) {
+            const sum = updatedGoals.reduce((acc, g) => acc + (Number(g.percent) || 0), 0)
+            overall = Math.round(sum / updatedGoals.length)
           }
-          // If plans exist, keep goals with live practice percent updated if applicable
-          plans = plans.map(p => {
-            let updatedGoals = p.goals
-            if (Array.isArray(p.goals)) {
-              updatedGoals = p.goals.map(g => {
-                const titleLower = (g.title || '').toLowerCase()
-                if (titleLower.includes('daily practice') || titleLower.includes('milestone routine') || titleLower.includes('practice') || titleLower.includes('exercise')) {
-                  return { ...g, percent: livePracticePercent }
-                }
-                return g
-              })
-            }
-            let overall = p.overallProgress
-            if (Array.isArray(updatedGoals) && updatedGoals.length > 0) {
-              const sum = updatedGoals.reduce((acc, g) => acc + (Number(g.percent) || 0), 0)
-              overall = Math.round(sum / updatedGoals.length)
-            }
-            return {
-              ...p,
-              goals: updatedGoals,
-              overallProgress: overall !== undefined ? overall : p.overallProgress
-            }
-          })
-        }
+          return {
+            ...p,
+            goals: updatedGoals,
+            overallProgress: overall !== undefined ? overall : p.overallProgress
+          }
+        })
 
         const patients = await prisma.patient.findMany({
           select: { id: true, fullName: true, email: true }
@@ -1343,23 +1301,24 @@ const getProgressOutcomes = async (req, res, next) => {
         const pIds = new Set([
           patient.id,
           req.user.id,
-          patient.fullName,
-          'mypatinet',
-          '8ccec08e-04e6-42ad-a165-1770dc089acf'
         ])
         allPatients.forEach(p => {
-          if (p.id === patient.id || p.userId === req.user.id || (p.email && p.email === req.user.email)) {
+          if (
+            p.id === patient.id ||
+            p.userId === req.user.id ||
+            (p.email && req.user.email && p.email.toLowerCase() === req.user.email.toLowerCase())
+          ) {
             pIds.add(p.id)
           }
         })
         allowedIds = Array.from(pIds).filter(Boolean)
 
         trends = await prisma.patientProgressTrend.findMany({
-          where: { OR: [{ patientId: { in: allowedIds } }, { patientId: null }] },
+          where: { patientId: { in: allowedIds } },
           orderBy: { createdAt: 'asc' }
         })
         measures = await prisma.patientOutcomeMeasure.findMany({
-          where: { OR: [{ patientId: { in: allowedIds } }, { patientId: null }] },
+          where: { patientId: { in: allowedIds } },
           orderBy: { createdAt: 'asc' }
         })
       }
@@ -1367,202 +1326,8 @@ const getProgressOutcomes = async (req, res, next) => {
       console.warn('DB progress outcomes query notice:', dbErr.message)
     }
 
-    if (!trends || trends.length === 0) {
-      trends = [
-        { id: 'tr_1', month: 'Jan', pain: 8, function: 32, mobility: 40 },
-        { id: 'tr_2', month: 'Feb', pain: 7, function: 46, mobility: 54 },
-        { id: 'tr_3', month: 'Mar', pain: 5, function: 62, mobility: 68 },
-        { id: 'tr_4', month: 'Apr', pain: 4, function: 74, mobility: 79 },
-        { id: 'tr_5', month: 'May', pain: 3, function: 84, mobility: 88 },
-        { id: 'tr_6', month: 'Jun', pain: 2, function: 92, mobility: 96 }
-      ]
-    }
-
-    if (!measures || measures.length === 0) {
-      measures = [
-        // Physiotherapy
-        {
-          id: 'om_1',
-          name: 'Visual Analogue Pain Scale (VAS)',
-          discipline: 'Physiotherapy',
-          type: 'Pain & Symptoms',
-          prevScore: '8.0 / 10',
-          score: '2.0 / 10',
-          targetGoal: '0.0 / 10',
-          status: 'Improved',
-          verifiedBy: 'Dr. Sarah Jenkins'
-        },
-        {
-          id: 'om_2',
-          name: 'Oswestry Disability Index (ODI)',
-          discipline: 'Physiotherapy',
-          type: 'Lumbar Spine',
-          prevScore: '36% (Moderate)',
-          score: '14% (Minimal)',
-          targetGoal: '0%',
-          status: 'Improved',
-          verifiedBy: 'Dr. Sarah Jenkins'
-        },
-        {
-          id: 'om_3',
-          name: 'Lower Extremity Functional Scale (LEFS)',
-          discipline: 'Physiotherapy',
-          type: 'Lower Limb',
-          prevScore: '42 / 80',
-          score: '74 / 80',
-          targetGoal: '80 / 80',
-          status: 'Improved',
-          verifiedBy: 'Dr. Sarah Jenkins'
-        },
-        {
-          id: 'om_4',
-          name: 'QuickDASH Upper Extremity',
-          discipline: 'Physiotherapy',
-          type: 'Shoulder & Upper Limb',
-          prevScore: '48% (Moderate)',
-          score: '12% (Minimal)',
-          targetGoal: '0%',
-          status: 'Improved',
-          verifiedBy: 'Dr. Sarah Jenkins'
-        },
-        // Speech Pathology
-        {
-          id: 'om_5',
-          name: 'Voice Handicap Index (VHI-10)',
-          discipline: 'Speech Pathology',
-          type: 'Vocal Function',
-          prevScore: '28 / 40 (Severe)',
-          score: '8 / 40 (Normal)',
-          targetGoal: '0 / 40',
-          status: 'Improved',
-          verifiedBy: 'Dr. Emily Watson'
-        },
-        {
-          id: 'om_6',
-          name: 'EAT-10 Swallowing Screening Tool',
-          discipline: 'Speech Pathology',
-          type: 'Swallowing Safety',
-          prevScore: '22 / 40',
-          score: '3 / 40',
-          targetGoal: '0 / 40',
-          status: 'Improved',
-          verifiedBy: 'Dr. Emily Watson'
-        },
-        {
-          id: 'om_7',
-          name: 'Spontaneous Speech Fluency (%)',
-          discipline: 'Speech Pathology',
-          type: 'Fluency & Articulation',
-          prevScore: '45%',
-          score: '90%',
-          targetGoal: '100%',
-          status: 'Improved',
-          verifiedBy: 'Dr. Emily Watson'
-        },
-        // Occupational Therapy
-        {
-          id: 'om_8',
-          name: 'Barthel ADL Daily Living Index',
-          discipline: 'Occupational Therapy',
-          type: 'Fine Motor & ADL',
-          prevScore: '55 / 100',
-          score: '90 / 100',
-          targetGoal: '100 / 100',
-          status: 'Improved',
-          verifiedBy: 'Dr. Alex Rivera'
-        },
-        {
-          id: 'om_9',
-          name: 'Nine-Hole Peg Test (9HPT)',
-          discipline: 'Occupational Therapy',
-          type: 'Manual Dexterity',
-          prevScore: '38.5s (Delayed)',
-          score: '19.5s (Functional)',
-          targetGoal: '18.0s',
-          status: 'Improved',
-          verifiedBy: 'Dr. Alex Rivera'
-        },
-        {
-          id: 'om_10',
-          name: 'COPM Performance Rating',
-          discipline: 'Occupational Therapy',
-          type: 'Occupational Satisfaction',
-          prevScore: '3.5 / 10',
-          score: '8.5 / 10',
-          targetGoal: '10 / 10',
-          status: 'Improved',
-          verifiedBy: 'Dr. Alex Rivera'
-        },
-        // Exercise Physiology
-        {
-          id: 'om_11',
-          name: '6-Minute Walk Test (6MWT)',
-          discipline: 'Exercise Physiology',
-          type: 'Aerobic Capacity',
-          prevScore: '310 Meters',
-          score: '540 Meters',
-          targetGoal: '600 Meters',
-          status: 'Improved',
-          verifiedBy: 'Marcus Vance (AEP)'
-        },
-        {
-          id: 'om_12',
-          name: 'VO2 Max Aerobic Capacity',
-          discipline: 'Exercise Physiology',
-          type: 'Cardiorespiratory',
-          prevScore: '28.5 mL/kg/min',
-          score: '42.0 mL/kg/min',
-          targetGoal: '45.0 mL/kg/min',
-          status: 'Improved',
-          verifiedBy: 'Marcus Vance (AEP)'
-        },
-        {
-          id: 'om_13',
-          name: 'Isometric Loading Peak Force',
-          discipline: 'Exercise Physiology',
-          type: 'Strength & Conditioning',
-          prevScore: '140 kg',
-          score: '230 kg',
-          targetGoal: '250 kg',
-          status: 'Improved',
-          verifiedBy: 'Marcus Vance (AEP)'
-        },
-        // Podiatry
-        {
-          id: 'om_14',
-          name: 'Plantar Morning Heel Pain (VAS)',
-          discipline: 'Podiatry',
-          type: 'Foot & Heel Pain',
-          prevScore: '8.5 / 10',
-          score: '1.0 / 10',
-          targetGoal: '0.0 / 10',
-          status: 'Improved',
-          verifiedBy: 'Dr. Liam O\'Connor'
-        },
-        {
-          id: 'om_15',
-          name: 'Foot Function Index (FFI)',
-          discipline: 'Podiatry',
-          type: 'Gait & Foot Mobility',
-          prevScore: '68% (Severe Limitation)',
-          score: '8% (Full Mobility)',
-          targetGoal: '0%',
-          status: 'Improved',
-          verifiedBy: 'Dr. Liam O\'Connor'
-        },
-        {
-          id: 'om_16',
-          name: 'Ankle Weight-Bearing Lunge (cm)',
-          discipline: 'Podiatry',
-          type: 'Ankle Dorsiflexion',
-          prevScore: '6.5 cm',
-          score: '12.5 cm',
-          targetGoal: '14.0 cm',
-          status: 'Improved',
-          verifiedBy: 'Dr. Liam O\'Connor'
-        }
-      ]
-    }
+    if (!Array.isArray(trends)) trends = []
+    if (!Array.isArray(measures)) measures = []
 
     let filteredMeasures = measures.filter(m => m.isPublishedToPortal !== false)
     if (selectedDisc && selectedDisc !== 'ALL') {
@@ -1604,8 +1369,8 @@ const getProgressOutcomes = async (req, res, next) => {
       )
     }
 
-    if (Array.isArray(inMemoryOutcomeMeasures) && inMemoryOutcomeMeasures.length > 0) {
-      const patientInMem = inMemoryOutcomeMeasures.filter(m => !m.patientId || (allowedIds && allowedIds.includes(m.patientId)))
+    if (Array.isArray(inMemoryOutcomeMeasures) && inMemoryOutcomeMeasures.length > 0 && allowedIds.length > 0) {
+      const patientInMem = inMemoryOutcomeMeasures.filter(m => m.patientId && allowedIds.includes(m.patientId))
       patientInMem.forEach(im => {
         if (!measures.some(m => m.id === im.id || (m.name === im.name && m.score === im.score))) {
           measures.unshift(im)
@@ -1618,20 +1383,14 @@ const getProgressOutcomes = async (req, res, next) => {
     let totalExCount = 0
     try {
       let patientExercises = []
-      if (prisma.prescribedExercise) {
-        const exWhere = allowedIds && allowedIds.length > 0 ? {
-          OR: [
-            { patientId: { in: allowedIds } },
-            { patientId: null }
-          ]
-        } : {}
+      if (prisma.prescribedExercise && allowedIds && allowedIds.length > 0) {
         patientExercises = await prisma.prescribedExercise.findMany({
-          where: exWhere,
+          where: { patientId: { in: allowedIds } },
           orderBy: { createdAt: 'desc' }
         }).catch(() => [])
       }
-      if (!patientExercises || patientExercises.length === 0) {
-        patientExercises = inMemoryExercises.filter(e => !e.patientId || (allowedIds && allowedIds.includes(e.patientId)))
+      if ((!patientExercises || patientExercises.length === 0) && allowedIds.length > 0) {
+        patientExercises = inMemoryExercises.filter(e => e.patientId && allowedIds.includes(e.patientId))
       }
       totalExCount = patientExercises.length
       completedExCount = patientExercises.filter(e => e.done).length
@@ -1640,18 +1399,25 @@ const getProgressOutcomes = async (req, res, next) => {
     }
 
     const compPercent = totalExCount > 0 ? Math.round((completedExCount / totalExCount) * 100) : 0
-    const latestTrend = trends[trends.length - 1] || { pain: 2, mobility: 96, function: 92 }
-    const firstTrend = trends[0] || { pain: 8, mobility: 40, function: 32 }
+    const hasTrends = Array.isArray(trends) && trends.length > 0
+    const latestTrend = hasTrends ? trends[trends.length - 1] : null
+    const firstTrend = hasTrends ? trends[0] : null
 
     const metrics = {
-      painIndex: `${latestTrend.pain} / 10 (${latestTrend.pain <= 3 ? 'Mild' : latestTrend.pain <= 6 ? 'Moderate' : 'Severe'})`,
-      painChange: `${Math.round(((latestTrend.pain - firstTrend.pain) / (firstTrend.pain || 1)) * 100)}% from initial intake`,
-      mobilityRating: `${latestTrend.mobility}% Rating`,
-      mobilityExpansion: `+${latestTrend.mobility - firstTrend.mobility}% ROM expansion`,
-      strengthRating: `${latestTrend.function || 85}% Rating`,
-      strengthIncrease: `+${(latestTrend.function || 85) - (firstTrend.function || 32)}% isometric loading capacity`,
+      painIndex: latestTrend ? `${latestTrend.pain} / 10 (${latestTrend.pain <= 3 ? 'Mild' : latestTrend.pain <= 6 ? 'Moderate' : 'Severe'})` : '—',
+      painChange: latestTrend && firstTrend
+        ? `${Math.round(((latestTrend.pain - firstTrend.pain) / (firstTrend.pain || 1)) * 100)}% from initial intake`
+        : 'No pain scores recorded',
+      mobilityRating: latestTrend ? `${latestTrend.mobility}% Rating` : '—',
+      mobilityExpansion: latestTrend && firstTrend
+        ? `+${latestTrend.mobility - firstTrend.mobility}% ROM expansion`
+        : 'No mobility scores recorded',
+      strengthRating: latestTrend ? `${latestTrend.function || 0}% Rating` : '—',
+      strengthIncrease: latestTrend && firstTrend
+        ? `+${(latestTrend.function || 0) - (firstTrend.function || 0)}% isometric loading capacity`
+        : 'No strength scores recorded',
       complianceCompleted: `${compPercent}% Completed`,
-      complianceStreak: completedExCount > 0 ? `${completedExCount + 5}-day active streak` : '0-day active streak'
+      complianceStreak: completedExCount > 0 ? `${completedExCount}-day active streak` : '0-day active streak'
     }
 
     res.json({
@@ -2313,6 +2079,7 @@ const getFundingAndClaims = async (req, res, next) => {
       const patient = await findOrCreatePatient(req.user)
 
       // 1. Fetch live claims strictly belonging to this patient from `prisma.patientClaim`
+      const deletedClaimKeys = new Set()
       if (prisma.patientClaim) {
         const storedClaims = await prisma.patientClaim.findMany({
           where: {
@@ -2324,23 +2091,33 @@ const getFundingAndClaims = async (req, res, next) => {
           orderBy: { createdAt: 'desc' }
         }).catch(() => [])
 
-        claims = storedClaims.map(c => ({
-          id: c.displayId || c.id,
-          rawId: c.id,
-          displayId: c.displayId || c.id,
-          patientId: c.patientId,
-          clinicId: c.clinicId,
-          invoiceId: c.invoiceId || c.invoice?.id || null,
-          invoiceNumber: c.invoiceNumber || c.invoice?.displayId || c.invoice?.invoiceNumber || null,
-          invoiceStatus: c.invoice?.status || null,
-          invoiceAmount: c.invoice ? `$${Number(c.invoice.amount || 0).toFixed(2)}` : null,
-          service: c.service,
-          date: c.date,
-          amount: c.amount,
-          funding: c.funding,
-          status: c.status,
-          createdAt: c.createdAt
-        }))
+        for (const c of storedClaims) {
+          if (c.status === 'Deleted') {
+            if (c.displayId) deletedClaimKeys.add(c.displayId)
+            if (c.invoiceId) deletedClaimKeys.add(c.invoiceId)
+            if (c.invoiceNumber) deletedClaimKeys.add(c.invoiceNumber)
+          }
+        }
+
+        claims = storedClaims
+          .filter(c => c.status !== 'Deleted')
+          .map(c => ({
+            id: c.displayId || c.id,
+            rawId: c.id,
+            displayId: c.displayId || c.id,
+            patientId: c.patientId,
+            clinicId: c.clinicId,
+            invoiceId: c.invoiceId || c.invoice?.id || null,
+            invoiceNumber: c.invoiceNumber || c.invoice?.displayId || c.invoice?.invoiceNumber || null,
+            invoiceStatus: c.invoice?.status || null,
+            invoiceAmount: c.invoice ? `$${Number(c.invoice.amount || 0).toFixed(2)}` : null,
+            service: c.service,
+            date: c.date,
+            amount: c.amount,
+            funding: c.funding,
+            status: c.status,
+            createdAt: c.createdAt
+          }))
       }
 
       // 2. Fetch live invoices strictly belonging to this patient from `prisma.invoice` and unify as claim remittance items
@@ -2391,8 +2168,15 @@ const getFundingAndClaims = async (req, res, next) => {
           }
         })
 
-        // Merge without duplicating existing claims referencing the same invoice
+        // Merge without duplicating existing or deleted claims referencing the same invoice
         for (const ic of invoiceClaims) {
+          const isDeleted =
+            deletedClaimKeys.has(ic.id) ||
+            deletedClaimKeys.has(ic.displayId) ||
+            (ic.invoiceId && deletedClaimKeys.has(ic.invoiceId)) ||
+            (ic.invoiceNumber && deletedClaimKeys.has(ic.invoiceNumber))
+          if (isDeleted) continue
+
           const alreadyLinked = claims.some(c =>
             c.id === ic.id ||
             c.displayId === ic.displayId ||
@@ -2670,6 +2454,42 @@ const deletePatientClaim = async (req, res, next) => {
       if (memItem) existing = memItem
     }
 
+    if (!existing && prisma.invoice && id.startsWith('CLM-')) {
+      const invSuffix = id.replace(/^CLM-/, '')
+      const invMatch = await prisma.invoice.findFirst({
+        where: {
+          patientId: patient.id,
+          OR: [
+            { displayId: `INV-${invSuffix}` },
+            { invoiceNumber: `INV-${invSuffix}` },
+            { id: invSuffix },
+            { displayId: invSuffix },
+            { invoiceNumber: invSuffix }
+          ]
+        }
+      })
+      if (invMatch) {
+        const invRef = invMatch.displayId || invMatch.invoiceNumber || invMatch.id
+        await prisma.patientClaim.upsert({
+          where: { displayId: id },
+          update: { status: 'Deleted' },
+          create: {
+            displayId: id,
+            patientId: patient.id,
+            clinicId: invMatch.clinicId || patient.clinicId || null,
+            invoiceId: invMatch.id,
+            invoiceNumber: invRef,
+            service: invMatch.service || 'Clinical Services Consultation',
+            date: invMatch.issueDate || invMatch.dueDate || new Date().toISOString().split('T')[0],
+            amount: `$${Number(invMatch.amount || invMatch.due || 0).toFixed(2)}`,
+            funding: 'Dismissed',
+            status: 'Deleted'
+          }
+        })
+        return res.json({ success: true, message: 'Claim record deleted successfully' })
+      }
+    }
+
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Claim record not found' })
     }
@@ -2679,7 +2499,14 @@ const deletePatientClaim = async (req, res, next) => {
     }
 
     if (prisma.patientClaim && existing.id) {
-      await prisma.patientClaim.delete({ where: { id: existing.id } })
+      if (existing.invoiceId) {
+        await prisma.patientClaim.update({
+          where: { id: existing.id },
+          data: { status: 'Deleted' }
+        })
+      } else {
+        await prisma.patientClaim.delete({ where: { id: existing.id } })
+      }
     }
 
     inMemoryClaimsHistory = inMemoryClaimsHistory.filter(c => c.id !== id && c.displayId !== id)
@@ -3511,12 +3338,7 @@ const getPatientAchievements = async (req, res, next) => {
     
     // 1. Fetch live exercises from database
     const exs = prisma.prescribedExercise ? await prisma.prescribedExercise.findMany({
-      where: {
-        OR: [
-          { patientId: patient.id },
-          { patientId: null }
-        ]
-      }
+      where: { patientId: patient.id }
     }).catch(() => []) : []
     
     const completedExs = exs.filter(e => e.done)
@@ -3524,12 +3346,7 @@ const getPatientAchievements = async (req, res, next) => {
 
     // 2. Fetch live treatment plan goals
     const plans = prisma.treatmentPlan ? await prisma.treatmentPlan.findMany({
-      where: {
-        OR: [
-          { patientId: patient.id },
-          { patientId: null }
-        ]
-      }
+      where: { patientId: patient.id }
     }).catch(() => []) : []
 
     let maxGoalPercent = 0

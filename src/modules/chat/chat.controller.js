@@ -28,9 +28,12 @@ const initChatTable = async () => {
         INDEX \`idx_sender_recip\` (\`senderId\`, \`recipientId\`)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `)
-    try {
+    const existingCols = await prisma.$queryRawUnsafe(
+      `SHOW COLUMNS FROM \`live_chat_messages\` LIKE 'isRecalled'`
+    )
+    if (!Array.isArray(existingCols) || existingCols.length === 0) {
       await prisma.$executeRawUnsafe(`ALTER TABLE \`live_chat_messages\` ADD COLUMN \`isRecalled\` BOOLEAN NOT NULL DEFAULT FALSE;`)
-    } catch (_) {}
+    }
     tableInitialized = true
   } catch (err) {
     console.warn('⚠️ live_chat_messages table init notice:', err.message)
