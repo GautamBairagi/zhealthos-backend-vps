@@ -1,5 +1,6 @@
 const prisma = require('../../config/db')
 const { emitEvent } = require('../../config/socket')
+const { resolveClinicIdFromReq } = require('../../utils/tenantContext')
 
 // Format relative time (e.g., 'Just now', '5 mins ago', '2 hours ago', 'Yesterday', 'May 12')
 const formatTimeAgo = (dateInput) => {
@@ -79,38 +80,31 @@ const seedRoleNotifications = async (targetRole, userId, clinicName = 'Clinic') 
   }
 }
 
-// GET /api/notifications
+// GET /api/notifications (strictly scoped by user & clinicId)
 const getNotifications = async (req, res) => {
   try {
     const user = req.user || {}
     const userId = user.id
     const targetRole = normalizeRole(user.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
 
-    // Check count for this specific target role
-    const roleCount = await prisma.notification.count({
-      where: {
-        OR: [
-          { target: 'ALL' },
-          { target: 'All' },
-          { target: targetRole },
-          { target: userId }
-        ]
-      }
-    }).catch(() => 0)
+    const tenantScope = (targetRole === 'SUPER_ADMIN' && !userClinicId)
+      ? {}
+      : (userClinicId ? { OR: [{ clinicId: userClinicId }, { clinicId: null, target: { in: ['ALL', 'All', userId] } }] } : { clinicId: null })
 
-    if (roleCount === 0) {
-      await seedRoleNotifications(targetRole, userId)
-    }
-
-    // Query notifications strictly scoped by target role, userId, or broadcast
     const notifications = await prisma.notification.findMany({
       where: {
-        OR: [
-          { target: 'ALL' },
-          { target: 'All' },
-          { target: targetRole },
-          { target: userId },
-          { userId: userId, type: 'sent' }
+        AND: [
+          tenantScope,
+          {
+            OR: [
+              { target: 'ALL' },
+              { target: 'All' },
+              { target: targetRole },
+              { target: userId },
+              { userId: userId, type: 'sent' }
+            ]
+          }
         ]
       },
       orderBy: {
@@ -121,6 +115,8 @@ const getNotifications = async (req, res) => {
 
     const formatted = notifications.map(n => ({
       id: n.id,
+      clinicId: n.clinicId || null,
+      userId: n.userId || null,
       title: n.title,
       message: n.message,
       target: n.target,
@@ -135,7 +131,7 @@ const getNotifications = async (req, res) => {
     return res.json({
       success: true,
       data: formatted,
-      unreadCount: formatted.filter(n => !n.isRead).length
+      unreadCount: formatted.filter(n => !n.isRead && n.type !== 'sent').length
     })
   } catch (error) {
     console.error('Error fetching notifications:', error)
@@ -149,8 +145,10 @@ const getNotifications = async (req, res) => {
 // POST /api/notifications/broadcast
 const broadcastNotification = async (req, res) => {
   try {
-    const { title, message, target } = req.body
+    const { title, message, target, clinicId: bodyClinicId } = req.body
     const user = req.user
+    const targetRole = normalizeRole(user?.role)
+    const resolvedClinicId = await resolveClinicIdFromReq(req)
 
     if (!title || !message) {
       return res.status(400).json({
@@ -160,20 +158,39 @@ const broadcastNotification = async (req, res) => {
     }
 
     const assignedTarget = target ? normalizeRole(target) : 'ALL'
+    const finalClinicId = targetRole === 'SUPER_ADMIN'
+      ? (bodyClinicId || resolvedClinicId || null)
+      : (resolvedClinicId || null)
 
     const notification = await prisma.notification.create({
       data: {
+        clinicId: finalClinicId,
         title,
         message,
         target: assignedTarget,
-        type: 'sent',
-        userId: user?.id || null,
+        type: 'inbox',
+        userId: null,
         isRead: false
       }
     })
 
+    if (user?.id) {
+      await prisma.notification.create({
+        data: {
+          clinicId: finalClinicId,
+          title,
+          message,
+          target: assignedTarget,
+          type: 'sent',
+          userId: user.id,
+          isRead: true
+        }
+      }).catch(() => null)
+    }
+
     const formatted = {
       id: notification.id,
+      clinicId: notification.clinicId,
       title: notification.title,
       message: notification.message,
       target: notification.target,
@@ -185,9 +202,8 @@ const broadcastNotification = async (req, res) => {
       createdAt: notification.createdAt
     }
 
-    // Emit live WebSocket notification event to all connected clients
     emitEvent('notification:new', formatted)
-    emitEvent('notification:refetch', { target: assignedTarget })
+    emitEvent('notification:refetch', { target: assignedTarget, clinicId: finalClinicId })
 
     return res.json({
       success: true,
@@ -206,6 +222,24 @@ const broadcastNotification = async (req, res) => {
 const markAsRead = async (req, res) => {
   try {
     const { id } = req.params
+    const user = req.user || {}
+    const targetRole = normalizeRole(user.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
+
+    const existing = await prisma.notification.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Notification not found' })
+    }
+
+    if (targetRole !== 'SUPER_ADMIN') {
+      if (existing.clinicId && userClinicId && existing.clinicId !== userClinicId) {
+        return res.status(403).json({ success: false, message: 'Forbidden: notification belongs to another clinic' })
+      }
+      const isRecipient = existing.target === 'ALL' || existing.target === 'All' || existing.target === targetRole || existing.target === user.id || existing.userId === user.id
+      if (!isRecipient) {
+        return res.status(403).json({ success: false, message: 'Forbidden: you cannot modify another user\'s notification' })
+      }
+    }
 
     const notification = await prisma.notification.update({
       where: { id },
@@ -230,16 +264,26 @@ const markAllAsRead = async (req, res) => {
   try {
     const user = req.user
     const targetRole = normalizeRole(user.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
+
+    const tenantScope = (targetRole === 'SUPER_ADMIN' && !userClinicId)
+      ? {}
+      : (userClinicId ? { OR: [{ clinicId: userClinicId }, { clinicId: null, target: { in: ['ALL', 'All', user.id] } }] } : { clinicId: null })
 
     await prisma.notification.updateMany({
       where: {
-        OR: [
-          { target: 'ALL' },
-          { target: 'All' },
-          { target: targetRole },
-          { target: user.id }
-        ],
-        isRead: false
+        AND: [
+          tenantScope,
+          {
+            OR: [
+              { target: 'ALL' },
+              { target: 'All' },
+              { target: targetRole },
+              { target: user.id }
+            ]
+          },
+          { isRead: false }
+        ]
       },
       data: {
         isRead: true
@@ -263,6 +307,24 @@ const markAllAsRead = async (req, res) => {
 const deleteNotification = async (req, res) => {
   try {
     const { id } = req.params
+    const user = req.user || {}
+    const targetRole = normalizeRole(user.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
+
+    const existing = await prisma.notification.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Notification not found' })
+    }
+
+    if (targetRole !== 'SUPER_ADMIN') {
+      if (existing.clinicId && userClinicId && existing.clinicId !== userClinicId) {
+        return res.status(403).json({ success: false, message: 'Forbidden: notification belongs to another clinic' })
+      }
+      const isRecipient = existing.target === user.id || existing.userId === user.id || existing.target === targetRole
+      if (!isRecipient) {
+        return res.status(403).json({ success: false, message: 'Forbidden: you cannot delete another user\'s notification' })
+      }
+    }
 
     await prisma.notification.delete({
       where: { id }

@@ -1,6 +1,8 @@
 const prisma = require('../../config/db')
 const bcrypt = require('bcryptjs')
 const crypto = require('crypto')
+const { resolveClinicIdFromReq, checkRecordClinicAccess } = require('../../utils/tenantContext')
+const { createClinicNotification } = require('../../utils/notificationHelper')
 
 // Helper function to resolve practitioner record for the authenticated user
 const getPractitionerFromReq = async (req) => {
@@ -22,68 +24,8 @@ const getPractitionerFromReq = async (req) => {
   return practitioner
 }
 
-// Helper function to resolve tenant clinicId for the authenticated user
-const getClinicIdFromReq = async (req) => {
-  if (!req?.user) return null
-  let clinicId = req.user.clinicId
-
-  if (!clinicId && req.user.profileData && typeof req.user.profileData === 'object' && req.user.profileData.clinicId) {
-    clinicId = req.user.profileData.clinicId
-  }
-
-  if (!clinicId && req.user.id) {
-    const userBranch = await prisma.userBranch.findFirst({
-      where: { userId: req.user.id },
-      include: { branch: true }
-    }).catch(() => null)
-    if (userBranch?.branch?.clinicId) {
-      clinicId = userBranch.branch.clinicId
-    }
-  }
-
-  if (!clinicId && req.user.email) {
-    const clinic = await prisma.clinic.findFirst({
-      where: { email: req.user.email.toLowerCase().trim() }
-    }).catch(() => null)
-    if (clinic) clinicId = clinic.id
-  }
-
-  if (!clinicId && req.user.id) {
-    const dbUser = await prisma.user.findUnique({ where: { id: req.user.id } }).catch(() => null)
-    if (dbUser?.profileData && typeof dbUser.profileData === 'object' && dbUser.profileData.clinicId) {
-      clinicId = dbUser.profileData.clinicId
-    }
-  }
-
-  if (!clinicId && (req.user.id || req.user.email)) {
-    const prac = await getPractitionerFromReq(req)
-    if (prac?.clinicId) clinicId = prac.clinicId
-  }
-
-  // Safe fallback for Clinic Admin: associate with primary active clinic if not yet explicitly bound
-  if (!clinicId && (req.user.role === 'CLINIC_ADMIN' || req.user.role === 'SUPER_ADMIN')) {
-    const activeClinic = await prisma.clinic.findFirst({
-      where: { status: 'Active' },
-      orderBy: { createdAt: 'asc' }
-    }).catch(() => null)
-    if (activeClinic) {
-      clinicId = activeClinic.id
-      if (req.user.id) {
-        await prisma.user.update({
-          where: { id: req.user.id },
-          data: {
-            profileData: {
-              ...(typeof req.user.profileData === 'object' && req.user.profileData !== null ? req.user.profileData : {}),
-              clinicId: activeClinic.id
-            }
-          }
-        }).catch(() => null)
-      }
-    }
-  }
-
-  return clinicId || null
-}
+// Strict tenant clinicId resolver (never falls back to another clinic's record)
+const getClinicIdFromReq = resolveClinicIdFromReq
 
 // Branches Management (With Multi-Tenant Clinic Isolation)
 const getBranches = async (req, res, next) => {
@@ -162,6 +104,14 @@ const createBranch = async (req, res, next) => {
 const updateBranch = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.branch.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Branch not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'branch')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     const { name, email, phone, address, timezone, status, businessHours } = req.body
     const branch = await prisma.branch.update({
       where: { id },
@@ -184,6 +134,14 @@ const updateBranch = async (req, res, next) => {
 const deleteBranch = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.branch.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Branch not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'branch')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     await prisma.branch.delete({ where: { id } })
     res.json({ success: true, message: 'Branch deleted successfully' })
   } catch (err) {
@@ -319,6 +277,7 @@ const updatePractitioner = async (req, res, next) => {
   try {
     const { id } = req.params
     const { name, specialty, email, password, phone, status, color, consultationFee, assignedBranches, availability, qualifications, bio } = req.body
+    const userClinicId = await getClinicIdFromReq(req)
 
     const existingPractitioner = await prisma.practitioner.findUnique({
       where: { id }
@@ -326,6 +285,8 @@ const updatePractitioner = async (req, res, next) => {
     if (!existingPractitioner) {
       return res.status(404).json({ success: false, message: 'Practitioner not found' })
     }
+    const denied = checkRecordClinicAccess(existingPractitioner.clinicId, req.user?.role, userClinicId, 'practitioner')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
 
     const cleanEmail = email ? email.trim().toLowerCase() : undefined
 
@@ -400,6 +361,14 @@ const updatePractitioner = async (req, res, next) => {
 const deletePractitioner = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.practitioner.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Practitioner not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'practitioner')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     await prisma.practitioner.delete({ where: { id } })
     res.json({ success: true, message: 'Practitioner deleted successfully' })
   } catch (err) {
@@ -880,11 +849,14 @@ const createInvoice = async (req, res, next) => {
 const updateInvoice = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
 
     const existingInv = await prisma.invoice.findUnique({ where: { id } })
     if (!existingInv) {
       return res.status(404).json({ success: false, message: 'Invoice not found' })
     }
+    const denied = checkRecordClinicAccess(existingInv.clinicId, req.user?.role, userClinicId, 'invoice')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
 
     const updateData = { ...req.body }
     delete updateData.id
@@ -1126,12 +1098,18 @@ const createAppointment = async (req, res, next) => {
     const userClinicId = await getClinicIdFromReq(req)
     const targetDate = date || new Date().toISOString().split('T')[0]
 
-    // Availability validation check
+    // Availability validation check (tenant-scoped)
     if (practitionerId || practitionerName) {
       const prac = practitionerId
-        ? await prisma.practitioner.findUnique({ where: { id: practitionerId } })
+        ? await prisma.practitioner.findFirst({
+            where: {
+              id: practitionerId,
+              ...(userClinicId ? { clinicId: userClinicId } : {})
+            }
+          })
         : await prisma.practitioner.findFirst({
             where: {
+              ...(userClinicId ? { clinicId: userClinicId } : {}),
               name: { contains: practitionerName.replace(/dr\.?\s*/i, '').trim() }
             }
           })
@@ -1162,6 +1140,29 @@ const createAppointment = async (req, res, next) => {
       }
     }
 
+    const targetStartTime = startTime || time || '09:00'
+
+    // Prevent double-booking the same practitioner on the same date & time within the clinic
+    if (practitionerId) {
+      const conflict = await prisma.appointment.findFirst({
+        where: {
+          ...(userClinicId ? { clinicId: userClinicId } : {}),
+          practitionerId,
+          date: targetDate,
+          startTime: targetStartTime,
+          status: { notIn: ['Cancelled', 'cancelled'] },
+        },
+        select: { id: true, patientName: true },
+      }).catch(() => null)
+      if (conflict) {
+        return res.status(409).json({
+          success: false,
+          isConflict: true,
+          message: `${practitionerName || 'This practitioner'} already has an appointment at ${targetStartTime} on ${targetDate}.`,
+        })
+      }
+    }
+
     const count = await prisma.appointment.count().catch(() => 0)
     const displayId = `APT-${String(count + 1).padStart(6, '0')}`
 
@@ -1181,7 +1182,7 @@ const createAppointment = async (req, res, next) => {
         branchId: branchId || null,
         branchName: branchName || null,
         date: targetDate,
-        startTime: startTime || time || '09:00',
+        startTime: targetStartTime,
         endTime: endTime || '10:00',
         status: status || 'Confirmed',
         location: location || 'Clinic',
@@ -1193,6 +1194,19 @@ const createAppointment = async (req, res, next) => {
       }
     })
 
+    if (appt.patientId) {
+      const targetPatient = await prisma.patient.findUnique({ where: { id: appt.patientId }, select: { userId: true } }).catch(() => null)
+      if (targetPatient?.userId) {
+        await createClinicNotification({
+          clinicId: userClinicId,
+          target: targetPatient.userId,
+          title: 'Appointment Scheduled',
+          message: `Your appointment with ${appt.practitionerName} is scheduled for ${appt.date} at ${appt.startTime}.`,
+          userId: req.user?.id || null,
+        })
+      }
+    }
+
     res.json({ success: true, data: appt })
   } catch (err) {
     next(err)
@@ -1202,6 +1216,14 @@ const createAppointment = async (req, res, next) => {
 const updateAppointment = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existingAppt = await prisma.appointment.findUnique({ where: { id } })
+    if (!existingAppt) {
+      return res.status(404).json({ success: false, message: 'Appointment not found' })
+    }
+    const denied = checkRecordClinicAccess(existingAppt.clinicId, req.user?.role, userClinicId, 'appointment')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     const {
       patientId, patientName, practitionerId, practitionerName,
       appointmentType, serviceName, date, time, startTime, endTime, notes, location, room,
@@ -1209,17 +1231,18 @@ const updateAppointment = async (req, res, next) => {
     } = req.body
 
     const updateData = {}
+    const pracScope = userClinicId ? { clinicId: userClinicId } : {}
     if (patientId !== undefined) updateData.patientId = patientId
     if (patientName !== undefined) updateData.patientName = patientName
     if (practitionerId !== undefined) {
       if (practitionerId) {
-        const foundPrac = await prisma.practitioner.findUnique({ where: { id: practitionerId } }).catch(() => null)
+        const foundPrac = await prisma.practitioner.findFirst({ where: { id: practitionerId, ...pracScope } }).catch(() => null)
         if (foundPrac) {
           updateData.practitionerId = foundPrac.id
           updateData.practitionerName = foundPrac.name
         } else {
           const foundByName = await prisma.practitioner.findFirst({
-            where: { name: { contains: practitionerName || practitionerId, mode: 'insensitive' } }
+            where: { ...pracScope, name: { contains: practitionerName || practitionerId } }
           }).catch(() => null)
           if (foundByName) {
             updateData.practitionerId = foundByName.id
@@ -1236,7 +1259,7 @@ const updateAppointment = async (req, res, next) => {
     } else if (practitionerName !== undefined && practitionerName) {
       updateData.practitionerName = practitionerName
       const foundByName = await prisma.practitioner.findFirst({
-        where: { name: { contains: practitionerName, mode: 'insensitive' } }
+        where: { ...pracScope, name: { contains: practitionerName } }
       }).catch(() => null)
       if (foundByName) {
         updateData.practitionerId = foundByName.id
@@ -1264,6 +1287,23 @@ const updateAppointment = async (req, res, next) => {
       where: { id },
       data: updateData
     })
+
+    if (appt.patientId && (date !== undefined || startTime !== undefined || time !== undefined || status !== undefined)) {
+      const targetPatient = await prisma.patient.findUnique({ where: { id: appt.patientId }, select: { userId: true } }).catch(() => null)
+      if (targetPatient?.userId) {
+        const isCancelled = String(appt.status || '').toLowerCase() === 'cancelled'
+        await createClinicNotification({
+          clinicId: userClinicId,
+          target: targetPatient.userId,
+          title: isCancelled ? 'Appointment Cancelled' : 'Appointment Updated',
+          message: isCancelled
+            ? `Your appointment on ${appt.date} at ${appt.startTime} was cancelled.`
+            : `Your appointment with ${appt.practitionerName} was updated to ${appt.date} at ${appt.startTime} (${appt.status}).`,
+          userId: req.user?.id || null,
+        })
+      }
+    }
+
     res.json({ success: true, data: appt })
   } catch (err) {
     next(err)
@@ -1273,6 +1313,14 @@ const updateAppointment = async (req, res, next) => {
 const deleteAppointment = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.appointment.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Appointment not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'appointment')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     await prisma.appointment.delete({ where: { id } })
     res.json({ success: true, message: 'Appointment deleted successfully from live database' })
   } catch (err) {
@@ -1410,12 +1458,17 @@ const formatPatientData = (p) => {
 const getPatientById = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const userRole = req.user?.role
     const patient = await prisma.patient.findUnique({
       where: { id },
       include: { user: { select: { id: true, role: true, profileData: true } } }
     })
     if (!patient) {
       return res.status(404).json({ success: false, message: 'Patient not found' })
+    }
+    if (!(userRole === 'SUPER_ADMIN' && !userClinicId) && userClinicId && patient.clinicId && patient.clinicId !== userClinicId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: patient belongs to another clinic' })
     }
     res.json({ success: true, data: formatPatientData(patient) })
   } catch (err) {
@@ -1537,9 +1590,14 @@ const createPatient = async (req, res, next) => {
 const updatePatient = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const userRole = req.user?.role
     const existing = await prisma.patient.findUnique({ where: { id } })
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Patient not found' })
+    }
+    if (!(userRole === 'SUPER_ADMIN' && !userClinicId) && userClinicId && existing.clinicId && existing.clinicId !== userClinicId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: patient belongs to another clinic' })
     }
 
     let existingExtra = {}
@@ -1670,6 +1728,15 @@ const updatePatient = async (req, res, next) => {
 const deletePatient = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const userRole = req.user?.role
+    const existing = await prisma.patient.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Patient not found' })
+    }
+    if (!(userRole === 'SUPER_ADMIN' && !userClinicId) && userClinicId && existing.clinicId && existing.clinicId !== userClinicId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: patient belongs to another clinic' })
+    }
     await prisma.appointment.deleteMany({ where: { patientId: id } }).catch(() => null)
     await prisma.invoice.deleteMany({ where: { patientId: id } }).catch(() => null)
     await prisma.patient.delete({ where: { id } })
@@ -1781,10 +1848,14 @@ const getContacts = async (req, res, next) => {
 const getContactById = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
     const contact = await prisma.contact.findUnique({ where: { id } })
     if (!contact) {
       return res.status(404).json({ success: false, message: 'Contact not found' })
     }
+    const denied = checkRecordClinicAccess(contact.clinicId, req.user?.role, userClinicId, 'contact')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     res.json({ success: true, data: contact })
   } catch (err) {
     next(err)
@@ -1843,6 +1914,14 @@ const createContact = async (req, res, next) => {
 const updateContact = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.contact.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Contact not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'contact')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     const updateData = { ...req.body }
 
     if (updateData.associatedClients && typeof updateData.associatedClients === 'string') {
@@ -1853,6 +1932,7 @@ const updateContact = async (req, res, next) => {
     }
 
     delete updateData.id
+    delete updateData.clinicId
     delete updateData.createdAt
     delete updateData.updatedAt
 
@@ -1869,6 +1949,14 @@ const updateContact = async (req, res, next) => {
 const deleteContact = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.contact.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Contact not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'contact')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     await prisma.contact.delete({ where: { id } })
     res.json({ success: true, message: 'Contact deleted successfully from live database' })
   } catch (err) {
@@ -1957,8 +2045,17 @@ const createWaitlist = async (req, res, next) => {
 const updateWaitlist = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.waitlist.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Waitlist entry not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'waitlist entry')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     const updateData = { ...req.body }
     delete updateData.id
+    delete updateData.clinicId
     delete updateData.createdAt
 
     const entry = await prisma.waitlist.update({
@@ -1974,6 +2071,14 @@ const updateWaitlist = async (req, res, next) => {
 const deleteWaitlist = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.waitlist.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Waitlist entry not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'waitlist entry')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     await prisma.waitlist.delete({ where: { id } })
     res.json({ success: true, message: 'Waitlist entry deleted successfully from live database' })
   } catch (err) {
@@ -2257,8 +2362,17 @@ const createPayment = async (req, res, next) => {
 const updatePayment = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.payment.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Payment not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'payment')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     const updateData = { ...req.body }
     delete updateData.id
+    delete updateData.clinicId
     delete updateData.createdAt
 
     if (updateData.amount !== undefined) updateData.amount = parseFloat(updateData.amount)
@@ -2276,6 +2390,14 @@ const updatePayment = async (req, res, next) => {
 const deletePayment = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.payment.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Payment not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'payment')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     await prisma.payment.delete({ where: { id } })
     res.json({ success: true, message: 'Payment entry deleted successfully from live database' })
   } catch (err) {
@@ -2355,8 +2477,17 @@ const createProduct = async (req, res, next) => {
 const updateProduct = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.product.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Product not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'product')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     const updateData = { ...req.body }
     delete updateData.id
+    delete updateData.clinicId
     delete updateData.createdAt
 
     if (updateData.price !== undefined) updateData.price = parseFloat(updateData.price)
@@ -2376,6 +2507,14 @@ const updateProduct = async (req, res, next) => {
 const deleteProduct = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.product.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Product not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'product')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     await prisma.product.delete({ where: { id } })
     res.json({ success: true, message: 'Product deleted successfully from live database' })
   } catch (err) {
@@ -3042,7 +3181,7 @@ const getReports = async (req, res, next) => {
 // Documents Management (Multi-Tenant Isolated)
 const getDocuments = async (req, res, next) => {
   try {
-    const { search, type, status, client, uploadedBy, date } = req.query
+    const { search, type, status, client, uploadedBy, date, patientId } = req.query
     const userRole = req.user?.role
     const userClinicId = await getClinicIdFromReq(req)
 
@@ -3129,6 +3268,7 @@ const getDocuments = async (req, res, next) => {
     if (type) documents = documents.filter(d => (d.type || '').toLowerCase() === type.toLowerCase())
     if (status) documents = documents.filter(d => (d.status || '').toLowerCase() === status.toLowerCase())
     if (client) documents = documents.filter(d => (d.patientName || '').toLowerCase() === client.toLowerCase())
+    if (patientId) documents = documents.filter(d => d.patientId === patientId)
     if (uploadedBy) documents = documents.filter(d => (d.uploadBy || '').toLowerCase() === uploadedBy.toLowerCase())
     if (date) documents = documents.filter(d => d.date === date)
 
@@ -3138,9 +3278,29 @@ const getDocuments = async (req, res, next) => {
   }
 }
 
+const getDocumentById = async (req, res, next) => {
+  try {
+    const { id } = req.params
+    const userRole = req.user?.role
+    const userClinicId = await getClinicIdFromReq(req)
+    const doc = await prisma.document.findUnique({ where: { id } })
+    if (!doc) {
+      return res.status(404).json({ success: false, message: 'Document not found' })
+    }
+    if (!(userRole === 'SUPER_ADMIN' && !userClinicId) && userClinicId && doc.clinicId && doc.clinicId !== userClinicId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: document belongs to another clinic' })
+    }
+    res.json({ success: true, data: { ...doc, uploadBy: doc.uploadBy || 'Clinic Admin' } })
+  } catch (err) {
+    next(err)
+  }
+}
+
+const recentDocumentInflight = new Map()
+
 const createDocument = async (req, res, next) => {
   try {
-    const { name, patientName, sentTo, uploadBy, date, type, status, patientId } = req.body
+    const { name, patientName, sentTo, uploadBy, date, type, status, patientId, content, metadata } = req.body
     const userClinicId = await getClinicIdFromReq(req)
     const userRole = req.user?.role
     let practitioner = null
@@ -3156,14 +3316,17 @@ const createDocument = async (req, res, next) => {
         where: { id: resolvedPatientId }
       }).catch(() => null)
       if (foundP) {
+        if (userClinicId && foundP.clinicId && foundP.clinicId !== userClinicId && userRole !== 'SUPER_ADMIN') {
+          return res.status(403).json({ success: false, message: 'Forbidden: patient belongs to another clinic' })
+        }
         resolvedPatientName = foundP.fullName || foundP.name || resolvedPatientName
       }
     } else if (patientName) {
       const foundP = await prisma.patient.findFirst({
         where: {
+          ...(userClinicId ? { clinicId: userClinicId } : {}),
           OR: [
             { fullName: { equals: patientName } },
-            { name: { equals: patientName } },
             { displayId: { equals: patientName } }
           ]
         }
@@ -3174,44 +3337,61 @@ const createDocument = async (req, res, next) => {
       }
     }
 
-    let uploaderName = practitioner?.name || req.user?.name || req.user?.email || uploadBy || 'Clinic Admin'
+    const uploaderName = practitioner?.name || req.user?.name || req.user?.email || uploadBy || 'Clinic Admin'
+    const docClinicId = userClinicId || practitioner?.clinicId || null
+    const docName = name || 'Document.doc'
+    const docType = type || 'Assessment'
 
-    let newDoc = await prisma.document.create({
-      data: {
-        clinicId: userClinicId || null,
-        practitionerId: practitioner?.id || null,
-        name: name || 'Document.doc',
-        patientName: resolvedPatientName,
-        sentTo: sentTo || '',
+    // Guard against rapid double-click / duplicate submissions within 15 seconds
+    const recentDup = await prisma.document.findFirst({
+      where: {
+        clinicId: docClinicId,
+        name: docName,
+        type: docType,
         uploadBy: uploaderName,
-        date: date || new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
-        type: type || 'Assessment',
-        status: status || 'Active',
-        patientId: resolvedPatientId
-      }
-    }).catch((dbErr) => {
-      console.warn('Prisma document creation error:', dbErr?.message)
-      return null
-    })
+        ...(resolvedPatientId ? { patientId: resolvedPatientId } : { patientName: resolvedPatientName }),
+        createdAt: { gte: new Date(Date.now() - 15000) }
+      },
+      orderBy: { createdAt: 'desc' }
+    }).catch(() => null)
 
-    if (!newDoc) {
-      newDoc = {
-        id: `doc_${Date.now()}`,
-        clinicId: userClinicId || null,
-        practitionerId: practitioner?.id || null,
-        name: name || 'Document.doc',
-        patientName: resolvedPatientName,
-        sentTo: sentTo || '',
-        uploadBy: uploaderName,
-        date: date || new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
-        type: type || 'Assessment',
-        status: status || 'Active',
-        patientId: resolvedPatientId,
-        createdAt: new Date().toISOString()
-      }
+    if (recentDup) {
+      return res.json({ success: true, data: recentDup, deduplicated: true })
     }
 
-    res.json({ success: true, data: newDoc, message: 'Document created successfully in live database' })
+    const inflightKey = `${docClinicId || 'global'}::${docName}::${docType}::${uploaderName}::${resolvedPatientId || resolvedPatientName}`
+    if (recentDocumentInflight.has(inflightKey)) {
+      const sharedDoc = await recentDocumentInflight.get(inflightKey)
+      return res.json({ success: true, data: sharedDoc, deduplicated: true })
+    }
+
+    const createPromise = prisma.document.create({
+      data: {
+        clinicId: docClinicId,
+        practitionerId: practitioner?.id || null,
+        name: docName,
+        patientName: resolvedPatientName,
+        sentTo: sentTo || '',
+        uploadBy: uploaderName,
+        updatedBy: uploaderName,
+        date: date || new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
+        type: docType,
+        status: status || 'Active',
+        patientId: resolvedPatientId,
+        content: content !== undefined && content !== null ? String(content) : null,
+        metadata: metadata && typeof metadata === 'object' ? metadata : null,
+      }
+    })
+
+    recentDocumentInflight.set(inflightKey, createPromise)
+    let newDoc
+    try {
+      newDoc = await createPromise
+    } finally {
+      recentDocumentInflight.delete(inflightKey)
+    }
+
+    res.status(201).json({ success: true, data: newDoc, message: 'Document saved in live database' })
   } catch (err) {
     next(err)
   }
@@ -3220,7 +3400,17 @@ const createDocument = async (req, res, next) => {
 const updateDocument = async (req, res, next) => {
   try {
     const { id } = req.params
-    const { name, patientName, sentTo, uploadBy, date, type, status, patientId } = req.body
+    const { name, patientName, sentTo, uploadBy, date, type, status, patientId, content, metadata } = req.body
+    const userRole = req.user?.role
+    const userClinicId = await getClinicIdFromReq(req)
+
+    const existing = await prisma.document.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Document not found' })
+    }
+    if (!(userRole === 'SUPER_ADMIN' && !userClinicId) && userClinicId && existing.clinicId && existing.clinicId !== userClinicId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: document belongs to another clinic' })
+    }
 
     const updatedDoc = await prisma.document.update({
       where: { id },
@@ -3229,26 +3419,17 @@ const updateDocument = async (req, res, next) => {
         ...(patientName !== undefined && { patientName }),
         ...(sentTo !== undefined && { sentTo }),
         ...(uploadBy !== undefined && { uploadBy }),
+        updatedBy: req.user?.name || req.user?.email || existing.updatedBy || existing.uploadBy,
         ...(date !== undefined && { date }),
         ...(type !== undefined && { type }),
         ...(status !== undefined && { status }),
-        ...(patientId !== undefined && { patientId })
-      }
-    }).catch(async () => {
-      return {
-        id,
-        name,
-        patientName,
-        sentTo,
-        uploadBy,
-        date,
-        type,
-        status,
-        patientId
+        ...(patientId !== undefined && { patientId }),
+        ...(content !== undefined && { content: content !== null ? String(content) : null }),
+        ...(metadata !== undefined && { metadata }),
       }
     })
 
-    res.json({ success: true, data: updatedDoc, message: 'Document updated successfully in live database' })
+    res.json({ success: true, data: updatedDoc, message: 'Document updated in live database' })
   } catch (err) {
     next(err)
   }
@@ -3257,6 +3438,17 @@ const updateDocument = async (req, res, next) => {
 const deleteDocument = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userRole = req.user?.role
+    const userClinicId = await getClinicIdFromReq(req)
+
+    const existing = await prisma.document.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Document not found' })
+    }
+    if (!(userRole === 'SUPER_ADMIN' && !userClinicId) && userClinicId && existing.clinicId && existing.clinicId !== userClinicId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: document belongs to another clinic' })
+    }
+
     await prisma.document.delete({ where: { id } })
     res.json({ success: true, message: 'Document deleted successfully from live database' })
   } catch (err) {
@@ -3372,17 +3564,10 @@ const getProfile = async (req, res, next) => {
 // Clinic Admin: Update Profile
 const updateProfile = async (req, res, next) => {
   try {
-    let userId = req.user?.id || req.user?.userId
+    const userId = req.user?.id || req.user?.userId
 
     if (!userId) {
-      const existingClinicAdmin = await prisma.user.findFirst({ where: { role: 'CLINIC_ADMIN' } })
-      if (existingClinicAdmin) {
-        userId = existingClinicAdmin.id
-      }
-    }
-
-    if (!userId) {
-      return res.status(404).json({ success: false, message: 'Clinic Admin user record not found' })
+      return res.status(401).json({ success: false, message: 'Authentication required to update profile' })
     }
 
     const { name, email, phone, avatarUrl, profileData, currentPassword, newPassword } = req.body
@@ -3507,15 +3692,16 @@ const updateProfile = async (req, res, next) => {
 const getClinicDetails = async (req, res, next) => {
   try {
     const clinicId = await getClinicIdFromReq(req)
-    let clinic = clinicId
-      ? await prisma.clinic.findUnique({ where: { id: clinicId } }).catch(() => null)
-      : null
-    if (!clinic) {
-      clinic = await prisma.clinic.findFirst()
+    if (!clinicId) {
+      return res.json({ success: true, data: null })
     }
 
+    const clinic = await prisma.clinic.findUnique({ where: { id: clinicId } }).catch(() => null)
     if (!clinic) {
-      return res.json({ success: true, data: null })
+      if (String(req.user?.role || '').toUpperCase() === 'SUPER_ADMIN') {
+        return res.json({ success: true, data: null })
+      }
+      return res.status(404).json({ success: false, message: 'Clinic record not found' })
     }
 
     res.json({ success: true, data: clinic })
@@ -3528,11 +3714,13 @@ const getClinicDetails = async (req, res, next) => {
 const updateClinicDetails = async (req, res, next) => {
   try {
     const clinicId = await getClinicIdFromReq(req)
-    let clinic = clinicId
-      ? await prisma.clinic.findUnique({ where: { id: clinicId } }).catch(() => null)
-      : null
+    if (!clinicId) {
+      return res.status(403).json({ success: false, message: 'No active clinic bound to this account' })
+    }
+
+    const clinic = await prisma.clinic.findUnique({ where: { id: clinicId } }).catch(() => null)
     if (!clinic) {
-      clinic = await prisma.clinic.findFirst()
+      return res.status(404).json({ success: false, message: 'Clinic record not found' })
     }
 
     const { 
@@ -3573,27 +3761,10 @@ const updateClinicDetails = async (req, res, next) => {
       }
     }
 
-    let updatedClinic = null
-    if (clinic) {
-      updatedClinic = await prisma.clinic.update({
-        where: { id: clinic.id },
-        data: updateData
-      })
-    } else {
-      updatedClinic = await prisma.clinic.create({
-        data: {
-          displayId: 'CLN-000001',
-          name: businessName || 'Clinic Admin',
-          email: businessEmail || '',
-          website: website || '',
-          address: address || '',
-          phone: phone || '',
-          country: country || 'Australia',
-          logoUrl: logoUrl || null,
-          featureFlags: updateData.featureFlags
-        }
-      })
-    }
+    const updatedClinic = await prisma.clinic.update({
+      where: { id: clinic.id },
+      data: updateData
+    })
 
     res.json({ success: true, message: 'Clinic details updated successfully', data: updatedClinic })
   } catch (err) {
@@ -3678,20 +3849,26 @@ const getAdmins = async (req, res, next) => {
 // Clinic Admin: Create Admin (With Multi-Tenant Isolation)
 const createAdmin = async (req, res, next) => {
   try {
-    const { name, email, phone, role, status, avatar, assignedBranches, permissions } = req.body
+    const { name, email, password, phone, role, status, avatar, assignedBranches, permissions } = req.body
     if (!name || !email) {
       return res.status(400).json({ success: false, message: 'Name and Email are required' })
     }
 
+    const cleanEmail = String(email).toLowerCase().trim()
     const userClinicId = await getClinicIdFromReq(req)
+    if (!userClinicId && req.user?.role !== 'SUPER_ADMIN') {
+      return res.status(403).json({ success: false, message: 'No active clinic bound to this account' })
+    }
 
-    const existingUser = await prisma.user.findUnique({ where: { email } })
+    const existingUser = await prisma.user.findUnique({ where: { email: cleanEmail } })
     if (existingUser) {
       return res.status(400).json({ success: false, message: 'User with this email already exists' })
     }
 
-    const bcrypt = require('bcryptjs')
-    const passwordHash = await bcrypt.hash('admin123', 10)
+    const rawPassword = (password && String(password).trim().length > 0)
+      ? String(password).trim()
+      : `Zos!${crypto.randomBytes(6).toString('base64url')}9`
+    const passwordHash = await bcrypt.hash(rawPassword, 10)
     const count = await prisma.user.count()
     const displayId = `ADM-${String(count + 1).padStart(6, '0')}`
 
@@ -3699,7 +3876,7 @@ const createAdmin = async (req, res, next) => {
       data: {
         displayId,
         name,
-        email,
+        email: cleanEmail,
         passwordHash,
         phone: phone || null,
         avatarUrl: avatar || null,
@@ -3713,6 +3890,20 @@ const createAdmin = async (req, res, next) => {
         }
       }
     })
+
+    if (userClinicId) {
+      const mainBranch = await prisma.branch.findFirst({
+        where: { clinicId: userClinicId },
+        orderBy: { createdAt: 'asc' },
+      }).catch(() => null)
+      if (mainBranch) {
+        await prisma.userBranch.upsert({
+          where: { userId_branchId: { userId: newUser.id, branchId: mainBranch.id } },
+          update: {},
+          create: { userId: newUser.id, branchId: mainBranch.id },
+        }).catch(() => null)
+      }
+    }
 
     const createdAdmin = {
       id: newUser.id,
@@ -3739,6 +3930,7 @@ const updateAdmin = async (req, res, next) => {
   try {
     const { id } = req.params
     const { name, email, phone, role, status, avatar, assignedBranches, permissions } = req.body
+    const userClinicId = await getClinicIdFromReq(req)
 
     const existingUser = await prisma.user.findUnique({ where: { id } })
     if (!existingUser) {
@@ -3746,12 +3938,17 @@ const updateAdmin = async (req, res, next) => {
     }
 
     const pData = (existingUser.profileData && typeof existingUser.profileData === 'object') ? existingUser.profileData : {}
+    if (req.user?.role !== 'SUPER_ADMIN') {
+      if (existingUser.role === 'SUPER_ADMIN' || !userClinicId || (pData.clinicId && pData.clinicId !== userClinicId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: administrator belongs to another clinic' })
+      }
+    }
 
     const updatedUser = await prisma.user.update({
       where: { id },
       data: {
         ...(name !== undefined && { name }),
-        ...(email !== undefined && { email }),
+        ...(email !== undefined && { email: String(email).toLowerCase().trim() }),
         ...(phone !== undefined && { phone }),
         ...(avatar !== undefined && { avatarUrl: avatar }),
         ...(status !== undefined && { status: status.toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE' }),
@@ -3788,6 +3985,20 @@ const updateAdmin = async (req, res, next) => {
 const deleteAdmin = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    if (id === req.user?.id) {
+      return res.status(400).json({ success: false, message: 'Cannot delete the currently logged-in administrator account' })
+    }
+    const existingUser = await prisma.user.findUnique({ where: { id } })
+    if (!existingUser) {
+      return res.status(404).json({ success: false, message: 'Admin not found' })
+    }
+    const pData = (existingUser.profileData && typeof existingUser.profileData === 'object') ? existingUser.profileData : {}
+    if (req.user?.role !== 'SUPER_ADMIN') {
+      if (existingUser.role === 'SUPER_ADMIN' || !userClinicId || (pData.clinicId && pData.clinicId !== userClinicId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: administrator belongs to another clinic' })
+      }
+    }
     await prisma.user.delete({ where: { id } })
     res.json({ success: true, message: 'Administrator deleted successfully' })
   } catch (err) {
@@ -3914,19 +4125,20 @@ const DEFAULT_INTEGRATIONS = [
   }
 ]
 
-// Clinic Admin: Get Integrations from DB
+// Clinic Admin: Get Integrations from DB (strictly tenant-scoped)
 const getIntegrations = async (req, res, next) => {
   try {
-    let clinic = await prisma.clinic.findFirst()
+    const clinicId = await getClinicIdFromReq(req)
+    if (!clinicId) {
+      return res.json({ success: true, data: DEFAULT_INTEGRATIONS })
+    }
+
+    const clinic = await prisma.clinic.findUnique({ where: { id: clinicId } })
     if (!clinic) {
-      clinic = await prisma.clinic.create({
-        data: {
-          displayId: 'CLN-000001',
-          name: 'CEO Therapy',
-          email: 'contact@ceotherapy.com.au',
-          featureFlags: { integrations: DEFAULT_INTEGRATIONS }
-        }
-      })
+      if (String(req.user?.role || '').toUpperCase() === 'SUPER_ADMIN') {
+        return res.json({ success: true, data: DEFAULT_INTEGRATIONS })
+      }
+      return res.status(404).json({ success: false, message: 'Clinic record not found' })
     }
 
     const flags = (clinic.featureFlags && typeof clinic.featureFlags === 'object') ? clinic.featureFlags : {}
@@ -3951,13 +4163,14 @@ const getIntegrations = async (req, res, next) => {
   }
 }
 
-// Clinic Admin: Update Integration status / sync timestamp / config in DB
+// Clinic Admin: Update Integration status / sync timestamp / config in DB (strictly tenant-scoped)
 const updateIntegration = async (req, res, next) => {
   try {
     const { id } = req.params
     const { connected, status, lastSync, config, errorMessage } = req.body
 
-    let clinic = await prisma.clinic.findFirst()
+    const clinicId = await getClinicIdFromReq(req)
+    const clinic = clinicId ? await prisma.clinic.findUnique({ where: { id: clinicId } }) : null
     if (!clinic) {
       return res.status(404).json({ success: false, message: 'Clinic record not found' })
     }
@@ -4027,13 +4240,14 @@ const updateIntegration = async (req, res, next) => {
   }
 }
 
-// Clinic Admin: Test Integration Connection
+// Clinic Admin: Test Integration Connection (strictly tenant-scoped)
 const testIntegration = async (req, res, next) => {
   try {
     const { id } = req.params
     const { config } = req.body
 
-    let clinic = await prisma.clinic.findFirst()
+    const clinicId = await getClinicIdFromReq(req)
+    const clinic = clinicId ? await prisma.clinic.findUnique({ where: { id: clinicId } }) : null
     if (!clinic) {
       return res.status(404).json({ success: false, message: 'Clinic record not found' })
     }
@@ -4114,7 +4328,7 @@ const testIntegration = async (req, res, next) => {
   }
 }
 
-// Clinic Admin: Create Custom Integration in DB
+// Clinic Admin: Create Custom Integration in DB (strictly tenant-scoped)
 const createIntegration = async (req, res, next) => {
   try {
     const { name, type, connected = false, description } = req.body
@@ -4122,7 +4336,8 @@ const createIntegration = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Integration name is required' })
     }
 
-    let clinic = await prisma.clinic.findFirst()
+    const clinicId = await getClinicIdFromReq(req)
+    const clinic = clinicId ? await prisma.clinic.findUnique({ where: { id: clinicId } }) : null
     if (!clinic) {
       return res.status(404).json({ success: false, message: 'Clinic record not found' })
     }
@@ -4164,11 +4379,12 @@ const createIntegration = async (req, res, next) => {
   }
 }
 
-// Clinic Admin: Delete Integration from DB
+// Clinic Admin: Delete Integration from DB (strictly tenant-scoped)
 const deleteIntegration = async (req, res, next) => {
   try {
     const { id } = req.params
-    let clinic = await prisma.clinic.findFirst()
+    const clinicId = await getClinicIdFromReq(req)
+    const clinic = clinicId ? await prisma.clinic.findUnique({ where: { id: clinicId } }) : null
     if (!clinic) {
       return res.status(404).json({ success: false, message: 'Clinic record not found' })
     }
@@ -4303,6 +4519,19 @@ const updateSettingsTemplate = async (req, res, next) => {
   try {
     const { type, id } = req.params
     const { name, category, content, status } = req.body
+    const userClinicId = await getClinicIdFromReq(req)
+    const userRole = req.user?.role
+
+    let model = prisma.noteTemplate
+    if (type === 'form' || type === 'forms') model = prisma.formTemplate
+    else if (type === 'letter' || type === 'letters') model = prisma.letterTemplate
+
+    const existing = await model.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Template not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, userRole, userClinicId, 'template')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
 
     let updated
     if (type === 'form' || type === 'forms') {
@@ -4344,13 +4573,21 @@ const updateSettingsTemplate = async (req, res, next) => {
 const deleteSettingsTemplate = async (req, res, next) => {
   try {
     const { type, id } = req.params
-    if (type === 'form' || type === 'forms') {
-      await prisma.formTemplate.delete({ where: { id } }).catch(() => null)
-    } else if (type === 'letter' || type === 'letters') {
-      await prisma.letterTemplate.delete({ where: { id } }).catch(() => null)
-    } else {
-      await prisma.noteTemplate.delete({ where: { id } }).catch(() => null)
+    const userClinicId = await getClinicIdFromReq(req)
+    const userRole = req.user?.role
+
+    let model = prisma.noteTemplate
+    if (type === 'form' || type === 'forms') model = prisma.formTemplate
+    else if (type === 'letter' || type === 'letters') model = prisma.letterTemplate
+
+    const existing = await model.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Template not found' })
     }
+    const denied = checkRecordClinicAccess(existing.clinicId, userRole, userClinicId, 'template')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
+    await model.delete({ where: { id } })
     res.json({ success: true, message: 'Template deleted successfully' })
   } catch (err) {
     next(err)
@@ -4361,13 +4598,9 @@ const updateInvoiceTemplates = async (req, res, next) => {
   try {
     const { paymentTerms, footerText, logoUrl } = req.body
     const userClinicId = await getClinicIdFromReq(req)
-    let clinic = null
-    if (userClinicId) {
-      clinic = await prisma.clinic.findUnique({ where: { id: userClinicId } })
-    }
-    if (!clinic) {
-      clinic = await prisma.clinic.findFirst()
-    }
+    const clinic = userClinicId
+      ? await prisma.clinic.findUnique({ where: { id: userClinicId } })
+      : null
     if (!clinic) {
       return res.status(404).json({ success: false, message: 'Clinic not found' })
     }
@@ -4454,6 +4687,14 @@ const createService = async (req, res, next) => {
 const updateService = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.serviceItem.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Service not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'service')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     const { name, category, price, duration, taxable, description, invoiceDescription, ndisCode, color, gst, archived } = req.body
 
     const updateData = {}
@@ -4482,6 +4723,14 @@ const updateService = async (req, res, next) => {
 const deleteService = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.serviceItem.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Service not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'service')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     await prisma.serviceItem.delete({ where: { id } })
     res.json({ success: true, message: 'Service deleted successfully' })
   } catch (err) {
@@ -4531,6 +4780,14 @@ const createCancellationReason = async (req, res, next) => {
 const updateCancellationReason = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.cancellationReason.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Cancellation reason not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'cancellation reason')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     const { reason, active, archived } = req.body
 
     const updateData = {}
@@ -4551,6 +4808,14 @@ const updateCancellationReason = async (req, res, next) => {
 const deleteCancellationReason = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.cancellationReason.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Cancellation reason not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'cancellation reason')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     await prisma.cancellationReason.delete({ where: { id } })
     res.json({ success: true, message: 'Cancellation reason deleted successfully' })
   } catch (err) {
@@ -4602,6 +4867,14 @@ const createClientTag = async (req, res, next) => {
 const updateClientTag = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.clientTag.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Client tag not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'client tag')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     const { name, color, iconName, icon } = req.body
 
     const updateData = {}
@@ -4623,6 +4896,14 @@ const updateClientTag = async (req, res, next) => {
 const deleteClientTag = async (req, res, next) => {
   try {
     const { id } = req.params
+    const userClinicId = await getClinicIdFromReq(req)
+    const existing = await prisma.clientTag.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Client tag not found' })
+    }
+    const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'client tag')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
     await prisma.clientTag.delete({ where: { id } })
     res.json({ success: true, message: 'Client tag deleted successfully' })
   } catch (err) {
@@ -4630,10 +4911,12 @@ const deleteClientTag = async (req, res, next) => {
   }
 }
 
-// ─── Payment Terms ────────────────────────────────────────────────────────────
+// ─── Payment Terms (Tenant-Scoped) ───────────────────────────────────────────
 const getPaymentTerms = async (req, res, next) => {
   try {
-    let setting = await prisma.systemSetting.findUnique({ where: { key: 'payment_terms' } })
+    const userClinicId = await getClinicIdFromReq(req)
+    const settingKey = userClinicId ? `payment_terms_${userClinicId}` : 'payment_terms'
+    let setting = await prisma.systemSetting.findUnique({ where: { key: settingKey } })
     if (!setting) {
       const defaultTerms = [
         { id: 'pt1', name: '7 Days', days: 7, isDefault: true },
@@ -4642,7 +4925,7 @@ const getPaymentTerms = async (req, res, next) => {
         { id: 'pt4', name: 'Due on Receipt', days: 0, isDefault: false }
       ]
       setting = await prisma.systemSetting.create({
-        data: { key: 'payment_terms', value: defaultTerms }
+        data: { key: settingKey, value: defaultTerms }
       })
     }
     res.json({ success: true, data: setting.value })
@@ -4654,10 +4937,12 @@ const getPaymentTerms = async (req, res, next) => {
 const updatePaymentTerms = async (req, res, next) => {
   try {
     const { terms } = req.body
+    const userClinicId = await getClinicIdFromReq(req)
+    const settingKey = userClinicId ? `payment_terms_${userClinicId}` : 'payment_terms'
     const setting = await prisma.systemSetting.upsert({
-      where: { key: 'payment_terms' },
+      where: { key: settingKey },
       update: { value: terms },
-      create: { key: 'payment_terms', value: terms }
+      create: { key: settingKey, value: terms }
     })
     res.json({ success: true, message: 'Payment terms updated successfully', data: setting.value })
   } catch (err) {
@@ -4928,14 +5213,16 @@ const createCommunication = async (req, res, next) => {
 const deleteCommunication = async (req, res, next) => {
   try {
     const { id } = req.params
-    try {
-      if (prisma.clientCommunication) {
-        await prisma.clientCommunication.delete({ where: { id } })
-      } else {
-        await prisma.$executeRawUnsafe(`DELETE FROM \`client_communications\` WHERE \`id\` = ?`, id)
+    const userClinicId = await getClinicIdFromReq(req)
+    if (prisma.clientCommunication) {
+      const existing = await prisma.clientCommunication.findUnique({ where: { id } })
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Communication record not found' })
       }
-    } catch (err) {
-      console.warn('Delete communication notice:', err.message)
+      const denied = checkRecordClinicAccess(existing.clinicId, req.user?.role, userClinicId, 'communication')
+      if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
+      await prisma.clientCommunication.delete({ where: { id } })
     }
     res.json({ success: true, message: 'Communication deleted successfully' })
   } catch (err) {
@@ -4946,34 +5233,36 @@ const deleteCommunication = async (req, res, next) => {
 const clearSampleTestData = async (req, res, next) => {
   try {
     const userClinicId = await getClinicIdFromReq(req)
+    if (!userClinicId) {
+      return res.status(403).json({ success: false, message: 'Clinic context required' })
+    }
 
-    // Clear waitlist entries matching test criteria
     await prisma.waitlist.deleteMany({
       where: {
+        clinicId: userClinicId,
         OR: [
-          { clientName: { contains: 'test', mode: 'insensitive' } },
-          { clientName: { contains: 'junk', mode: 'insensitive' } },
-          { clientName: { contains: 'dummy', mode: 'insensitive' } },
-          ...(userClinicId ? [{ clinicId: userClinicId }] : [])
+          { clientName: { contains: 'test' } },
+          { clientName: { contains: 'junk' } },
+          { clientName: { contains: 'dummy' } },
         ]
       }
     }).catch(() => null)
 
-    // Clear test documents
     await prisma.document.deleteMany({
       where: {
+        clinicId: userClinicId,
         OR: [
-          { name: { contains: 'test', mode: 'insensitive' } },
-          { name: { contains: 'dummy', mode: 'insensitive' } },
-          { patientName: { contains: 'test', mode: 'insensitive' } },
-          { patientName: { contains: 'junk', mode: 'insensitive' } },
+          { name: { contains: 'test' } },
+          { name: { contains: 'dummy' } },
+          { patientName: { contains: 'test' } },
+          { patientName: { contains: 'junk' } },
         ]
       }
     }).catch(() => null)
 
     res.json({
       success: true,
-      message: 'Sample test records, junk board entries, and dummy records cleared successfully from live database!'
+      message: 'Sample test records cleared successfully for current clinic.'
     })
   } catch (err) {
     next(err)
@@ -5003,6 +5292,7 @@ module.exports = {
   deleteProduct,
   getReports,
   getDocuments,
+  getDocumentById,
   createDocument,
   updateDocument,
   deleteDocument,

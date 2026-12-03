@@ -42,6 +42,7 @@ router.get('/patients', controller.getPatients)
 router.get('/patients/:id', controller.getPatientById)
 router.post('/patients', controller.createPatient)
 router.put('/patients/:id', controller.updatePatient)
+router.delete('/patients/:id', controller.deletePatient)
 
 router.get('/cases', controller.getCases)
 router.post('/cases', controller.createCase)
@@ -78,7 +79,13 @@ router.delete('/settings/templates/:type/:id', adminController.deleteSettingsTem
 router.put('/settings/invoice-templates', adminController.updateInvoiceTemplates)
 
 router.get('/documents', adminController.getDocuments)
+router.get('/documents/:id', adminController.getDocumentById)
 router.post('/documents', adminController.createDocument)
+router.put('/documents/:id', adminController.updateDocument)
+router.delete('/documents/:id', adminController.deleteDocument)
+
+router.get('/forms', controller.getAssignedPatientForms)
+router.post('/forms/assign', controller.assignPatientForm)
 
 router.get('/invoices', adminController.getInvoices)
 router.post('/invoices', adminController.createInvoice)

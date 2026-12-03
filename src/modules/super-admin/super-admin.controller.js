@@ -1,6 +1,8 @@
 const prisma = require('../../config/db')
 const bcrypt = require('bcryptjs')
+const crypto = require('crypto')
 const { generateDisplayId } = require('../../utils/displayId.util')
+const { provisionClinicWithOnboarding } = require('../../utils/clinicOnboardingService')
 
 // Super Admin: Get all clinics
 const getClinics = async (req, res, next) => {
@@ -27,22 +29,50 @@ const getClinics = async (req, res, next) => {
   }
 }
 
-// Super Admin: Create clinic
+// Super Admin: Create clinic with transactional multi-tenant onboarding
 const createClinic = async (req, res, next) => {
   try {
     const {
-      name, email, phone, contact, address, country, state, logoUrl, avatar,
-      contactPerson, website, salesperson, referral, staffCount, patientsCount, revenue, tier, status
+      name, email, adminEmail, phone, contact, address, country, state, logoUrl, avatar,
+      contactPerson, website, salesperson, referral, staffCount, patientsCount, revenue, tier, status,
+      password, adminPassword, billingCycle, aiUsageLimit
     } = req.body
 
-    const fullAddress = address || (state || country ? `${state || ''} ${country || ''}`.trim() : null)
-    const displayId = await generateDisplayId('clinic', 'CLN')
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ success: false, message: 'Clinic name is required' })
+    }
 
-    const clinic = await prisma.clinic.create({
-      data: {
-        displayId,
-        name: name || 'New Clinic',
-        email: email || null,
+    const fullAddress = address || (state || country ? `${state || ''} ${country || ''}`.trim() : null)
+    const normalizedEmail = email ? String(email).toLowerCase().trim() : null
+    const targetAdminEmail = (adminEmail || normalizedEmail || '').toLowerCase().trim()
+
+    if (targetAdminEmail) {
+      const existingClinicWithEmail = await prisma.clinic.findFirst({
+        where: { email: targetAdminEmail },
+        select: { id: true, name: true }
+      }).catch(() => null)
+      if (existingClinicWithEmail) {
+        return res.status(400).json({
+          success: false,
+          message: `A clinic (${existingClinicWithEmail.name}) is already registered with email ${targetAdminEmail}`
+        })
+      }
+      const existingUser = await prisma.user.findUnique({
+        where: { email: targetAdminEmail },
+        select: { id: true, role: true, profileData: true }
+      }).catch(() => null)
+      if (existingUser && existingUser.profileData?.clinicId) {
+        return res.status(400).json({
+          success: false,
+          message: `Email ${targetAdminEmail} is already assigned to another clinic`
+        })
+      }
+    }
+
+    const provisioned = await provisionClinicWithOnboarding({
+      clinicData: {
+        name: String(name).trim(),
+        email: normalizedEmail,
         phone: phone || contact || null,
         address: fullAddress,
         logoUrl: logoUrl || avatar || null,
@@ -52,29 +82,52 @@ const createClinic = async (req, res, next) => {
         state: state || null,
         salesperson: salesperson || null,
         referral: referral || null,
-        staffCount: parseInt(staffCount) || 1,
-        patientsCount: parseInt(patientsCount) || 0,
-        revenue: parseFloat(revenue) || 0,
+        staffCount,
+        patientsCount,
+        revenue,
         tier: tier || 'Basic',
         status: status || 'Active',
+        aiUsageLimit: aiUsageLimit ? parseInt(aiUsageLimit, 10) : undefined,
+      },
+      adminUserData: targetAdminEmail
+        ? {
+            email: targetAdminEmail,
+            name: contactPerson || `${String(name).trim()} Admin`,
+            phone: phone || contact || null,
+            password: adminPassword || password || null,
+          }
+        : null,
+      subscriptionData: {
+        billingCycle: billingCycle || 'Monthly',
+      },
+      auditData: {
+        category: 'Onboarding',
+        action: `Created and initialized clinic: ${String(name).trim()}`,
+        actor: req.user?.name || req.user?.email || 'Super Admin',
+        role: req.user?.role || 'SUPER_ADMIN',
+        severity: 'Info',
       },
     })
 
-    if (clinic.email) {
-      const cleanEmail = clinic.email.toLowerCase().trim()
-      const existingUser = await prisma.user.findUnique({ where: { email: cleanEmail } })
-      if (existingUser) {
-        const existingPData = (existingUser.profileData && typeof existingUser.profileData === 'object') ? existingUser.profileData : {}
-        await prisma.user.update({
-          where: { id: existingUser.id },
-          data: {
-            profileData: { ...existingPData, clinicId: clinic.id }
-          }
-        }).catch(() => null)
-      }
-    }
-
-    res.json({ success: true, data: clinic })
+    return res.status(201).json({
+      success: true,
+      message: 'Clinic created and onboarded successfully',
+      data: {
+        ...provisioned.clinic,
+        branches: provisioned.mainBranch ? [provisioned.mainBranch] : [],
+        subscriptions: provisioned.subscription ? [provisioned.subscription] : [],
+        adminUser: provisioned.adminUser
+          ? {
+              id: provisioned.adminUser.id,
+              displayId: provisioned.adminUser.displayId,
+              email: provisioned.adminUser.email,
+              name: provisioned.adminUser.name,
+              role: provisioned.adminUser.role,
+            }
+          : null,
+        initialPassword: provisioned.temporaryPassword || null,
+      },
+    })
   } catch (err) {
     next(err)
   }
@@ -654,7 +707,8 @@ const createAdmin = async (req, res, next) => {
     }
 
     const salt = await bcrypt.genSalt(10)
-    const passwordHash = await bcrypt.hash(password || '12345678', salt)
+    const generatedTempPassword = !password ? `Zos!${crypto.randomBytes(6).toString('base64url')}9` : null
+    const passwordHash = await bcrypt.hash(password || generatedTempPassword, salt)
 
     let userRole = 'SUPER_ADMIN'
     if (role === 'ClinicAdmin' || role === 'Clinic Admin' || role === 'CLINIC_ADMIN') {
@@ -695,6 +749,20 @@ const createAdmin = async (req, res, next) => {
         profileData: targetClinicId ? { clinicId: targetClinicId } : undefined
       },
     })
+
+    if (targetClinicId) {
+      const clinicBranch = await prisma.branch.findFirst({
+        where: { clinicId: targetClinicId },
+        orderBy: { createdAt: 'asc' },
+      }).catch(() => null)
+      if (clinicBranch) {
+        await prisma.userBranch.upsert({
+          where: { userId_branchId: { userId: newAdmin.id, branchId: clinicBranch.id } },
+          update: {},
+          create: { userId: newAdmin.id, branchId: clinicBranch.id },
+        }).catch(() => null)
+      }
+    }
 
     if (userRole === 'SALES_EXECUTIVE') {
       await prisma.salesUser.upsert({
@@ -1783,17 +1851,23 @@ const resetClinicPassword = async (req, res, next) => {
 
     // Check if user exists with this clinic email
     const existingUser = await prisma.user.findUnique({ where: { email: clinic.email.toLowerCase() } })
+    let targetUserId = existingUser?.id || null
 
     if (existingUser) {
-      // User exists - update password and activate
+      const existingPData = (existingUser.profileData && typeof existingUser.profileData === 'object') ? existingUser.profileData : {}
+      // User exists - update password, activate, and ensure clinicId binding
       await prisma.user.update({
         where: { id: existingUser.id },
-        data: { passwordHash: hashedPassword, status: 'ACTIVE' }
+        data: {
+          passwordHash: hashedPassword,
+          status: 'ACTIVE',
+          profileData: { ...existingPData, clinicId: clinic.id, clinicName: clinic.name }
+        }
       })
     } else {
-      // User does NOT exist - create new CLINIC_ADMIN account
+      // User does NOT exist - create new CLINIC_ADMIN account linked to clinic
       const displayId = await generateDisplayId('user', 'ADM')
-      await prisma.user.create({
+      const createdUser = await prisma.user.create({
         data: {
           displayId,
           name: clinic.contactPerson || clinic.name + ' Admin',
@@ -1801,9 +1875,25 @@ const resetClinicPassword = async (req, res, next) => {
           passwordHash: hashedPassword,
           phone: clinic.phone || null,
           role: 'CLINIC_ADMIN',
-          status: 'ACTIVE'
+          status: 'ACTIVE',
+          profileData: { clinicId: clinic.id, clinicName: clinic.name }
         }
       })
+      targetUserId = createdUser.id
+    }
+
+    if (targetUserId) {
+      const clinicBranch = await prisma.branch.findFirst({
+        where: { clinicId: clinic.id },
+        orderBy: { createdAt: 'asc' },
+      }).catch(() => null)
+      if (clinicBranch) {
+        await prisma.userBranch.upsert({
+          where: { userId_branchId: { userId: targetUserId, branchId: clinicBranch.id } },
+          update: {},
+          create: { userId: targetUserId, branchId: clinicBranch.id },
+        }).catch(() => null)
+      }
     }
 
     const count = await prisma.auditLog.count()
@@ -2865,7 +2955,20 @@ const deleteMessageBoardItem = async (req, res, next) => {
   }
 }
 
+const { getAiUsageSummary } = require('../../utils/aiUsageTracker')
+
+const getAiUsage = async (req, res, next) => {
+  try {
+    const clinicId = req.query?.clinicId || null
+    const data = await getAiUsageSummary({ clinicId })
+    res.json({ success: true, data })
+  } catch (err) {
+    next(err)
+  }
+}
+
 module.exports = {
+  getAiUsage,
   getMessageBoardItems,
   createMessageBoardItem,
   deleteMessageBoardItem,

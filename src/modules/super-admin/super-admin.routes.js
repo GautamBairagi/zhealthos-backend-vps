@@ -124,8 +124,9 @@ router.post('/change-password', controller.changePassword)
 router.get('/login-history', controller.getLoginHistory)
 router.delete('/sessions/:id', controller.revokeSession)
 
-// Platform Analytics
+// Platform Analytics & AI Usage
 router.get('/platform-analytics', controller.getPlatformAnalytics)
+router.get('/ai-usage', controller.getAiUsage)
 
 module.exports = router
 

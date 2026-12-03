@@ -107,6 +107,7 @@ model Branch {
   userBranches UserBranch[]
   appointments Appointment[]
 
+  @@index([clinicId])
   @@map("branches")
 }
 
@@ -143,6 +144,7 @@ model Practitioner {
   user         User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
   appointments Appointment[]
 
+  @@index([clinicId])
   @@map("practitioners")
 }
 
@@ -193,6 +195,7 @@ model Patient {
   healthShares    PatientHealthShare[]
   patientInvoices PatientInvoice[]
 
+  @@index([clinicId])
   @@map("patients")
 }
 
@@ -211,6 +214,7 @@ model Waitlist {
   branch                String?
   createdAt             DateTime @default(now())
 
+  @@index([clinicId])
   @@map("waitlists")
 }
 
@@ -242,6 +246,7 @@ model Appointment {
   practitioner Practitioner? @relation(fields: [practitionerId], references: [id], onDelete: SetNull)
   branch       Branch?       @relation(fields: [branchId], references: [id], onDelete: SetNull)
 
+  @@index([clinicId])
   @@map("appointments")
 }
 
@@ -270,6 +275,7 @@ model Invoice {
   claims            PatientClaim[]
   idempotencyRecord InvoiceIdempotency?
 
+  @@index([clinicId])
   @@map("invoices")
 }
 
@@ -306,6 +312,7 @@ model Payment {
 
   idempotencyRecord PaymentIdempotency?
 
+  @@index([clinicId])
   @@map("payments")
 }
 
@@ -341,6 +348,7 @@ model Product {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
+  @@index([clinicId])
   @@map("products")
 }
 
@@ -352,13 +360,17 @@ model Document {
   patientName    String
   sentTo         String?
   uploadBy       String   @default("Clinic Admin")
+  updatedBy      String?
   date           String
   type           String   @default("Assessment")
   status         String   @default("Active")
   patientId      String?
+  content        String?  @db.LongText
+  metadata       Json?
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
+  @@index([clinicId, patientId])
   @@map("documents")
 }
 
@@ -521,6 +533,7 @@ model FormTemplate {
   lastModified String
   createdAt    DateTime @default(now())
 
+  @@index([clinicId])
   @@map("form_templates")
 }
 
@@ -533,6 +546,7 @@ model LetterTemplate {
   status    String   @default("active")
   createdAt DateTime @default(now())
 
+  @@index([clinicId])
   @@map("letter_templates")
 }
 
@@ -543,6 +557,7 @@ model NoteTemplate {
   content   String   @db.Text
   createdAt DateTime @default(now())
 
+  @@index([clinicId])
   @@map("note_templates")
 }
 
@@ -713,6 +728,7 @@ model ServiceItem {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
+  @@index([clinicId])
   @@map("service_items")
 }
 
@@ -724,6 +740,7 @@ model CancellationReason {
   archived  Boolean  @default(false)
   createdAt DateTime @default(now())
 
+  @@index([clinicId])
   @@map("cancellation_reasons")
 }
 
@@ -735,6 +752,7 @@ model ClientTag {
   iconName  String   @default("TagOutlined")
   createdAt DateTime @default(now())
 
+  @@index([clinicId])
   @@map("client_tags")
 }
 
@@ -778,13 +796,16 @@ model Contact {
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
+  @@index([clinicId])
   @@map("contacts")
 }
 
 model TreatmentPlan {
   id              String   @id @default(uuid())
   displayId       String?  @unique
+  clinicId        String?
   patientId       String?
+  practitionerId  String?
   condition       String
   practitioner    String
   stage           String
@@ -795,41 +816,55 @@ model TreatmentPlan {
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
+  @@index([clinicId])
+  @@index([patientId])
   @@map("treatment_plans")
 }
 
 model PrescribedExercise {
   id              String   @id @default(uuid())
+  clinicId        String?
   patientId       String?
+  practitionerId  String?
   treatmentPlanId String?
   name            String
+  sets            Int?     @default(3)
   reps            String
+  frequency       String?  @default("Daily")
+  instructions    String?  @db.Text
   note            String?
   done            Boolean  @default(false)
+  compliance      Json?
   img             String?  @db.Text
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
+  @@index([clinicId])
+  @@index([patientId])
   @@map("prescribed_exercises")
 }
 
 model PatientOutcomeMeasure {
-  id          String    @id @default(uuid())
-  patientId   String?
-  clinicId    String?
-  name        String
-  type        String
-  prevScore   String?
-  score       String
-  status      String    @default("Improved")
-  verifiedBy  String?
-  verifiedAt  DateTime?
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
+  id                  String    @id @default(uuid())
+  patientId           String?
+  clinicId            String?
+  name                String
+  type                String
+  discipline          String?
+  prevScore           String?
+  score               String
+  targetGoal          String?   @default("0%")
+  isPublishedToPortal Boolean   @default(true)
+  status              String    @default("Improved")
+  verifiedBy          String?
+  verifiedAt          DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
 
   patient     Patient?  @relation(fields: [patientId], references: [id], onDelete: Cascade)
 
   @@index([patientId, createdAt])
+  @@index([clinicId, patientId])
   @@map("patient_outcome_measures")
 }
 
@@ -856,6 +891,10 @@ model PatientForm {
   clinicId    String?
   name        String
   category    String
+  discipline  String?
+  dueDate     String?
+  questions   Json?
+  assignedBy  String?
   status      String    @default("Pending")
   formData    Json?
   submittedAt DateTime?
@@ -865,6 +904,7 @@ model PatientForm {
   patient     Patient?  @relation(fields: [patientId], references: [id], onDelete: Cascade)
 
   @@index([patientId, createdAt])
+  @@index([clinicId, patientId])
   @@map("patient_forms")
 }
 
@@ -1007,6 +1047,7 @@ model CareTeamMessage {
 
 model Notification {
   id        String   @id @default(uuid())
+  clinicId  String?
   title     String
   message   String   @db.Text
   target    String   // 'SUPER_ADMIN', 'CLINIC_ADMIN', 'PRACTITIONER', 'SALES_EXECUTIVE', 'PATIENT', 'All', or user ID
@@ -1017,6 +1058,7 @@ model Notification {
   updatedAt DateTime @updatedAt
 
   @@index([target, createdAt])
+  @@index([clinicId, target, createdAt])
   @@map("notifications")
 }
 
@@ -1032,6 +1074,7 @@ model ApiKey {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  @@index([clinicId])
   @@map("api_keys")
 }
 
@@ -1093,4 +1136,28 @@ model LiveChatMessage {
 
   @@index([clinicId, createdAt])
   @@map("live_chat_messages")
+}
+
+model AiUsageLog {
+  id               String   @id @default(uuid())
+  userId           String?
+  userName         String?
+  userRole         String?
+  clinicId         String?
+  clinicName       String?
+  patientId        String?
+  feature          String   @default("AI Chat")
+  model            String   @default("gemini-2.5-flash")
+  promptTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  totalTokens      Int      @default(0)
+  estimatedCostUsd Float    @default(0)
+  status           String   @default("SUCCESS")
+  errorMessage     String?  @db.Text
+  createdAt        DateTime @default(now())
+
+  @@index([clinicId, createdAt])
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@map("ai_usage_logs")
 }

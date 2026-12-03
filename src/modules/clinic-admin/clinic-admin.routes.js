@@ -38,6 +38,7 @@ router.delete('/products/:id', authorize('SUPER_ADMIN', 'CLINIC_ADMIN', 'PRACTIT
 router.get('/reports', controller.getReports)
 
 router.get('/documents', controller.getDocuments)
+router.get('/documents/:id', controller.getDocumentById)
 router.post('/documents', controller.createDocument)
 router.put('/documents/:id', controller.updateDocument)
 router.delete('/documents/:id', controller.deleteDocument)
@@ -64,6 +65,9 @@ router.get('/cases', practitionerController.getCases)
 router.post('/cases', practitionerController.createCase)
 router.put('/cases/:id', practitionerController.updateCase)
 router.delete('/cases/:id', practitionerController.deleteCase)
+
+router.get('/forms', practitionerController.getAssignedPatientForms)
+router.post('/forms/assign', practitionerController.assignPatientForm)
 
 router.get('/contacts', controller.getContacts)
 router.get('/contacts/:id', controller.getContactById)

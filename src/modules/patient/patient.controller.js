@@ -1,6 +1,20 @@
 const prisma = require('../../config/db')
 const { emitEvent } = require('../../config/socket')
 const { normalizeRole } = require('../../middlewares/role.middleware')
+const { resolveClinicIdFromReq, checkRecordClinicAccess } = require('../../utils/tenantContext')
+const { createClinicNotification } = require('../../utils/notificationHelper')
+
+const parseMoneyValue = (val) => {
+  if (typeof val === 'number' && !isNaN(val)) return val
+  if (!val) return 0
+  const parsed = parseFloat(String(val).replace(/[^0-9.-]/g, ''))
+  return isNaN(parsed) ? 0 : parsed
+}
+
+const formatMoneyValue = (num) => {
+  const safe = Number(num) || 0
+  return `$${safe.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
 
 const CLINICAL_GOAL_MUTATION_ROLES = ['SUPER_ADMIN', 'CLINIC_ADMIN', 'PRACTITIONER']
 
@@ -338,6 +352,14 @@ const createAppointment = async (req, res, next) => {
       },
     })
 
+    await createClinicNotification({
+      clinicId: targetClinicId,
+      target: 'PRACTITIONER',
+      title: 'New Patient Appointment Booked',
+      message: `${newAppointment.patientName} booked an appointment with ${newAppointment.practitionerName} on ${newAppointment.date} at ${newAppointment.startTime}.`,
+      userId: req.user?.id || null,
+    })
+
     res.json({ success: true, data: newAppointment })
   } catch (err) {
     next(err)
@@ -348,10 +370,14 @@ const rescheduleAppointment = async (req, res, next) => {
   try {
     const { id } = req.params
     const { date, startTime, notes } = req.body
+    const patient = await findOrCreatePatient(req.user)
 
     const existing = await prisma.appointment.findUnique({ where: { id } })
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Appointment not found' })
+    }
+    if (existing.patientId && existing.patientId !== patient.id) {
+      return res.status(403).json({ success: false, message: 'Forbidden: cannot reschedule another patient\'s appointment' })
     }
 
     if (existing.practitionerId && date) {
@@ -384,6 +410,14 @@ const rescheduleAppointment = async (req, res, next) => {
       },
     })
 
+    await createClinicNotification({
+      clinicId: updated.clinicId || patient.clinicId,
+      target: 'PRACTITIONER',
+      title: 'Appointment Rescheduled',
+      message: `${patient.fullName} rescheduled appointment to ${updated.date} at ${updated.startTime}.`,
+      userId: req.user?.id || null,
+    })
+
     res.json({ success: true, data: updated })
   } catch (err) {
     next(err)
@@ -393,15 +427,27 @@ const rescheduleAppointment = async (req, res, next) => {
 const cancelAppointment = async (req, res, next) => {
   try {
     const { id } = req.params
+    const patient = await findOrCreatePatient(req.user)
 
     const existing = await prisma.appointment.findUnique({ where: { id } })
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Appointment not found' })
     }
+    if (existing.patientId && existing.patientId !== patient.id) {
+      return res.status(403).json({ success: false, message: 'Forbidden: cannot cancel another patient\'s appointment' })
+    }
 
     const updated = await prisma.appointment.update({
       where: { id },
       data: { status: 'Cancelled' },
+    })
+
+    await createClinicNotification({
+      clinicId: updated.clinicId || patient.clinicId,
+      target: 'PRACTITIONER',
+      title: 'Appointment Cancelled',
+      message: `${patient.fullName} cancelled appointment on ${updated.date} at ${updated.startTime}.`,
+      userId: req.user?.id || null,
     })
 
     res.json({ success: true, data: updated })
@@ -569,33 +615,14 @@ const getPatientClinicUsers = async (req, res, next) => {
       }
     }
 
-    if (!clinicId) {
-      const clinicWithPractitioners = await prisma.practitioner.findFirst({
-        where: { status: 'Active', clinicId: { not: null } }
-      })
-      if (clinicWithPractitioners?.clinicId) {
-        clinicId = clinicWithPractitioners.clinicId
-      } else {
-        const firstClinic = await prisma.clinic.findFirst()
-        if (firstClinic) clinicId = firstClinic.id
-      }
-      if (clinicId) {
-        await prisma.patient.update({ where: { id: patient.id }, data: { clinicId } }).catch(() => null)
-      }
-    }
-
-    // Query ONLY practitioners belonging to THIS clinic
+    // Query ONLY practitioners belonging to THIS clinic (never leak Clinic #1 to unbound patients)
     const clinicPractitioners = clinicId
       ? await prisma.practitioner.findMany({
           where: { clinicId: clinicId, status: 'Active' },
           include: { user: { select: { id: true, avatarUrl: true, email: true } } },
           orderBy: { name: 'asc' }
         })
-      : await prisma.practitioner.findMany({
-          where: { status: 'Active' },
-          include: { user: { select: { id: true, avatarUrl: true, email: true } } },
-          take: 5
-        })
+      : []
 
     // Also fetch all users with avatarUrl for matching by email or userId
     const usersWithAvatar = await prisma.user.findMany({
@@ -789,24 +816,27 @@ const sendCareTeamMessage = async (req, res, next) => {
       }
     })
 
-    // 2. Create in-app Notification for the recipient role (Practitioner / Clinic Admin / Super Admin)
-    await prisma.notification.create({
-      data: {
-        title: `Message from Patient ${patientName}`,
-        message: `[${target}] (${category || 'General'}): "${content.slice(0, 120)}${content.length > 120 ? '...' : ''}"`,
-        target: notifTarget,
-        type: 'inbox',
-        isRead: false,
-        userId: req.user.id
-      }
-    }).catch(() => null)
-
-    // 3. Emit real-time Socket.IO event for live desktop/mobile push
-    emitEvent('notification:new', {
-      title: `Patient Message (${patientName})`,
-      message: `To ${target}: ${content}`,
-      target: notifTarget
+    // 2. Create clinic-scoped Notification for the recipient role (Practitioner / Clinic Admin / Super Admin)
+    await createClinicNotification({
+      clinicId: patient.clinicId || null,
+      title: `Message from Patient ${patientName}`,
+      message: `[${target}] (${category || 'General'}): "${content.slice(0, 120)}${content.length > 120 ? '...' : ''}"`,
+      target: notifTarget,
+      type: 'inbox',
+      userId: req.user?.id || null
     })
+    // Also record in sender's Sent Notifications tab
+    if (req.user?.id) {
+      await createClinicNotification({
+        clinicId: patient.clinicId || null,
+        title: `Message to ${target}`,
+        message: `(${category || 'General'}): "${content.slice(0, 120)}${content.length > 120 ? '...' : ''}"`,
+        target: req.user.id,
+        type: 'sent',
+        userId: req.user.id,
+        isRead: true
+      })
+    }
     emitEvent('care_team:message', {
       patientId: patient.id,
       patientName,
@@ -857,98 +887,86 @@ let inMemoryExercises = []
 
 const getTreatmentPlans = async (req, res, next) => {
   try {
-    const { search, status } = req.query
+    const { search, status, patientId: queryPatientId } = req.query
     let plans = []
-    let patientObj = null
+    const userRole = normalizeRole(req.user?.role)
 
-    try {
-      if (prisma.treatmentPlan) {
-        let whereClause = {}
-        if (req.user?.role === 'PATIENT') {
-          patientObj = await findOrCreatePatient(req.user)
-          const allPatients = await prisma.patient.findMany({
-            select: { id: true, fullName: true, email: true, userId: true }
-          }).catch(() => [])
+    if (prisma.treatmentPlan) {
+      let whereClause = {}
+      let clinicScope = {}
 
-          const pIds = new Set([
-            patientObj.id,
-            req.user.id,
-          ])
-
-          allPatients.forEach(p => {
-            if (
-              p.id === patientObj.id ||
-              p.userId === req.user.id ||
-              (p.email && req.user.email && p.email.toLowerCase() === req.user.email.toLowerCase())
-            ) {
-              pIds.add(p.id)
-            }
-          })
-
-          const allowedIds = Array.from(pIds).filter(Boolean)
-
-          whereClause = {
-            patientId: { in: allowedIds }
-          }
+      if (userRole === 'PATIENT') {
+        const patientObj = await findOrCreatePatient(req.user)
+        const allowedIds = Array.from(new Set([patientObj.id, req.user.id].filter(Boolean)))
+        whereClause = {
+          patientId: { in: allowedIds },
+          ...(patientObj.clinicId ? { OR: [{ clinicId: patientObj.clinicId }, { clinicId: null }] } : {}),
         }
-
-        plans = await prisma.treatmentPlan.findMany({
-          where: whereClause,
-          orderBy: { createdAt: 'desc' }
-        })
-
-        // Fetch patient's prescribed exercises to compute live daily practice progress
-        const exs = prisma.prescribedExercise ? await prisma.prescribedExercise.findMany({
-          where: whereClause,
-          orderBy: { createdAt: 'desc' }
-        }).catch(() => []) : []
-
-        const completedExCount = exs.filter(e => e.done).length
-        const totalExCount = exs.length
-        const livePracticePercent = totalExCount > 0 ? Math.round((completedExCount / totalExCount) * 100) : 0
-
-        // Update goals with live practice percent when treatment plans exist
-        plans = plans.map(p => {
-          let updatedGoals = p.goals
-          if (Array.isArray(p.goals)) {
-            updatedGoals = p.goals.map(g => {
-              const titleLower = (g.title || '').toLowerCase()
-              if (titleLower.includes('daily practice') || titleLower.includes('milestone routine') || titleLower.includes('practice') || titleLower.includes('exercise')) {
-                return { ...g, percent: livePracticePercent }
-              }
-              return g
-            })
-          }
-          let overall = p.overallProgress
-          if (Array.isArray(updatedGoals) && updatedGoals.length > 0) {
-            const sum = updatedGoals.reduce((acc, g) => acc + (Number(g.percent) || 0), 0)
-            overall = Math.round(sum / updatedGoals.length)
-          }
-          return {
-            ...p,
-            goals: updatedGoals,
-            overallProgress: overall !== undefined ? overall : p.overallProgress
-          }
-        })
-
-        const patients = await prisma.patient.findMany({
-          select: { id: true, fullName: true, email: true }
-        }).catch(() => [])
-
-        plans = plans.map(p => {
-          const matched = patients.find(pt => pt.id === p.patientId)
-          return {
-            ...p,
-            patientName: matched ? matched.fullName.trim() : (p.patientId || 'Patient')
-          }
-        })
+        clinicScope = patientObj.clinicId ? { clinicId: patientObj.clinicId } : {}
+      } else {
+        const userClinicId = await resolveClinicIdFromReq(req)
+        if (!userClinicId && userRole !== 'SUPER_ADMIN') {
+          return res.json({ success: true, data: [] })
+        }
+        clinicScope = userClinicId ? { clinicId: userClinicId } : {}
+        whereClause = {
+          ...clinicScope,
+          ...(queryPatientId ? { patientId: queryPatientId } : {}),
+        }
       }
-    } catch (dbErr) {
-      console.warn('DB treatment plans query notice:', dbErr.message)
-    }
 
-    if (!plans || plans.length === 0) {
-      plans = inMemoryTreatmentPlans
+      plans = await prisma.treatmentPlan.findMany({
+        where: whereClause,
+        orderBy: { createdAt: 'desc' }
+      })
+
+      const exs = prisma.prescribedExercise ? await prisma.prescribedExercise.findMany({
+        where: whereClause,
+        orderBy: { createdAt: 'desc' }
+      }).catch(() => []) : []
+
+      const completedExCount = exs.filter(e => e.done).length
+      const totalExCount = exs.length
+      const livePracticePercent = totalExCount > 0 ? Math.round((completedExCount / totalExCount) * 100) : 0
+
+      plans = plans.map(p => {
+        let updatedGoals = p.goals
+        if (Array.isArray(p.goals)) {
+          updatedGoals = p.goals.map(g => {
+            const titleLower = (g.title || '').toLowerCase()
+            if (titleLower.includes('daily practice') || titleLower.includes('milestone routine') || titleLower.includes('practice') || titleLower.includes('exercise')) {
+              return { ...g, percent: livePracticePercent }
+            }
+            return g
+          })
+        }
+        let overall = p.overallProgress
+        if (Array.isArray(updatedGoals) && updatedGoals.length > 0) {
+          const sum = updatedGoals.reduce((acc, g) => acc + (Number(g.percent) || 0), 0)
+          overall = Math.round(sum / updatedGoals.length)
+        }
+        return {
+          ...p,
+          goals: updatedGoals,
+          overallProgress: overall !== undefined ? overall : p.overallProgress
+        }
+      })
+
+      const planPatientIds = Array.from(new Set(plans.map(p => p.patientId).filter(Boolean)))
+      const patients = planPatientIds.length > 0
+        ? await prisma.patient.findMany({
+            where: { id: { in: planPatientIds }, ...clinicScope },
+            select: { id: true, fullName: true }
+          }).catch(() => [])
+        : []
+
+      plans = plans.map(p => {
+        const matched = patients.find(pt => pt.id === p.patientId)
+        return {
+          ...p,
+          patientName: matched ? matched.fullName.trim() : (p.patientId || 'Patient')
+        }
+      })
     }
 
     let filtered = [...plans]
@@ -981,51 +999,57 @@ const createTreatmentPlan = async (req, res, next) => {
       })
     }
 
-    const { patientId, condition, practitioner, stage, overallProgress, goals, timeline, status } = req.body
-
-    let targetPatientId = patientId
-    if (!targetPatientId && prisma.patient) {
-      const firstPatient = await prisma.patient.findFirst().catch(() => null)
-      targetPatientId = firstPatient?.id || null
+    const userClinicId = await resolveClinicIdFromReq(req)
+    if (!userClinicId && userRole !== 'SUPER_ADMIN') {
+      return res.status(403).json({ success: false, message: 'No active clinic bound to create treatment plan' })
     }
 
-    const newPlan = {
-      id: `tp_${Date.now()}`,
-      displayId: `TP-${String(Math.floor(Math.random() * 900000) + 100000)}`,
-      patientId: targetPatientId,
-      condition: condition || 'General Rehabilitation Plan',
-      practitioner: practitioner || req.user?.name || 'Treating Clinician',
-      stage: stage || 'Phase 1: Initial Assessment',
-      overallProgress: overallProgress !== undefined ? Number(overallProgress) : 25,
-      status: status || 'Active',
-      goals: goals || [],
-      timeline: timeline || []
+    const { patientId, practitionerId, condition, practitioner, stage, overallProgress, goals, timeline, status } = req.body
+    if (!patientId) {
+      return res.status(400).json({ success: false, message: 'patientId is required to create a treatment plan.' })
     }
 
-    if (prisma.treatmentPlan) {
-      try {
-        const dbCreated = await prisma.treatmentPlan.create({
-          data: {
-            patientId: targetPatientId,
-            displayId: newPlan.displayId,
-            condition: newPlan.condition,
-            practitioner: newPlan.practitioner,
-            stage: newPlan.stage,
-            overallProgress: newPlan.overallProgress,
-            status: newPlan.status,
-            goals: newPlan.goals,
-            timeline: newPlan.timeline
-          }
-        })
-        inMemoryTreatmentPlans.unshift(dbCreated)
-        return res.status(201).json({ success: true, data: dbCreated })
-      } catch (dbErr) {
-        console.log('Saved to in-memory treatment plan fallback:', dbErr.message)
+    const targetPatient = await prisma.patient.findFirst({
+      where: {
+        id: patientId,
+        ...(userClinicId ? { clinicId: userClinicId } : {}),
+      },
+      select: { id: true, clinicId: true, userId: true, fullName: true }
+    })
+    if (!targetPatient) {
+      return res.status(404).json({ success: false, message: 'Patient not found in your clinic.' })
+    }
+
+    const targetClinicId = targetPatient.clinicId || userClinicId || null
+    const displayId = `TP-${String(Math.floor(Math.random() * 900000) + 100000)}`
+
+    const dbCreated = await prisma.treatmentPlan.create({
+      data: {
+        clinicId: targetClinicId,
+        patientId: targetPatient.id,
+        practitionerId: practitionerId || null,
+        displayId,
+        condition: condition || 'General Rehabilitation Plan',
+        practitioner: practitioner || req.user?.name || 'Treating Clinician',
+        stage: stage || 'Phase 1: Initial Assessment',
+        overallProgress: overallProgress !== undefined ? Number(overallProgress) : 25,
+        status: status || 'Active',
+        goals: goals || [],
+        timeline: timeline || []
       }
+    })
+
+    if (targetPatient.userId) {
+      await createClinicNotification({
+        clinicId: targetClinicId,
+        target: targetPatient.userId,
+        title: 'New Treatment Plan Assigned',
+        message: `${dbCreated.practitioner} assigned "${dbCreated.condition}" to your care portal.`,
+        userId: req.user?.id || null,
+      })
     }
 
-    inMemoryTreatmentPlans.unshift(newPlan)
-    res.status(201).json({ success: true, data: newPlan })
+    return res.status(201).json({ success: true, data: dbCreated })
   } catch (err) {
     next(err)
   }
@@ -1042,80 +1066,59 @@ const updateTreatmentPlan = async (req, res, next) => {
     }
 
     const { id } = req.params
+    const userClinicId = await resolveClinicIdFromReq(req)
     const updateData = { ...req.body }
 
-    // Fetch existing plan to verify existence and protect boundaries
-    let existingPlan = null
-    if (prisma.treatmentPlan) {
-      existingPlan = await prisma.treatmentPlan.findUnique({ where: { id } }).catch(() => null)
-    }
+    const existingPlan = await prisma.treatmentPlan.findUnique({ where: { id } }).catch(() => null)
     if (!existingPlan) {
-      existingPlan = inMemoryTreatmentPlans.find(p => p.id === id)
-    }
-
-    if (!existingPlan && !id.startsWith('tp_auto_')) {
       return res.status(404).json({
         success: false,
         message: 'Treatment plan not found.'
       })
     }
 
-    // Verify patientId cannot be manipulated to mutate another patient's goals
-    if (existingPlan && updateData.patientId && String(updateData.patientId) !== String(existingPlan.patientId)) {
+    const denied = checkRecordClinicAccess(existingPlan.clinicId, userRole, userClinicId, 'treatment plan')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
+
+    if (updateData.patientId && String(updateData.patientId) !== String(existingPlan.patientId)) {
       return res.status(403).json({
         success: false,
         message: "Forbidden. Cannot modify another patient's treatment plan or clinical goals."
       })
     }
 
-    delete updateData.patientId
+    const {
+      condition,
+      title,
+      practitioner,
+      stage,
+      status,
+      overallProgress,
+      progress,
+      goals,
+      timeline
+    } = updateData
 
-    if (updateData.overallProgress === undefined && Array.isArray(updateData.goals) && updateData.goals.length > 0) {
-      const sum = updateData.goals.reduce((acc, g) => acc + (Number(g.percent) || 0), 0)
-      updateData.overallProgress = Math.round(sum / updateData.goals.length)
+    const sanitizedData = {}
+    if (condition !== undefined || title !== undefined) sanitizedData.condition = condition ?? title
+    if (practitioner !== undefined) sanitizedData.practitioner = practitioner
+    if (stage !== undefined || status !== undefined) sanitizedData.stage = stage ?? status
+    if (overallProgress !== undefined || progress !== undefined) {
+      sanitizedData.overallProgress = Number(overallProgress ?? progress) || 0
+    }
+    if (goals !== undefined) sanitizedData.goals = goals
+    if (timeline !== undefined) sanitizedData.timeline = timeline
+
+    if (sanitizedData.overallProgress === undefined && Array.isArray(sanitizedData.goals) && sanitizedData.goals.length > 0) {
+      const sum = sanitizedData.goals.reduce((acc, g) => acc + (Number(g.percent) || 0), 0)
+      sanitizedData.overallProgress = Math.round(sum / sanitizedData.goals.length)
     }
 
-    if (prisma.treatmentPlan) {
-      try {
-        if (id.startsWith('tp_auto_')) {
-          const patient = await findOrCreatePatient(req.user)
-          const created = await prisma.treatmentPlan.create({
-            data: {
-              patientId: patient?.id,
-              displayId: `TP-${String(Math.floor(Math.random() * 900000) + 100000)}`,
-              condition: updateData.condition || 'Active Clinical Rehabilitation Program',
-              practitioner: updateData.practitioner || 'Dr. Sarah Jenkins (Treating Clinician)',
-              stage: updateData.stage || 'Phase 1: Active Rehabilitation & Practice',
-              overallProgress: updateData.overallProgress !== undefined ? Number(updateData.overallProgress) : 35,
-              status: updateData.status || 'Active',
-              goals: updateData.goals || [],
-              timeline: updateData.timeline || []
-            }
-          })
-          return res.json({ success: true, data: created })
-        }
-
-        const updated = await prisma.treatmentPlan.update({
-          where: { id },
-          data: updateData
-        })
-        const idx = inMemoryTreatmentPlans.findIndex(p => p.id === id)
-        if (idx !== -1) {
-          inMemoryTreatmentPlans[idx] = { ...inMemoryTreatmentPlans[idx], ...updated }
-        }
-        return res.json({ success: true, data: updated })
-      } catch (dbErr) {
-        console.log('Treatment plan update fallback notice:', dbErr.message)
-      }
-    }
-
-    const idx = inMemoryTreatmentPlans.findIndex(p => p.id === id)
-    if (idx !== -1) {
-      inMemoryTreatmentPlans[idx] = { ...inMemoryTreatmentPlans[idx], ...updateData }
-      return res.json({ success: true, data: inMemoryTreatmentPlans[idx] })
-    }
-
-    res.json({ success: true, data: { id, ...updateData } })
+    const updated = await prisma.treatmentPlan.update({
+      where: { id },
+      data: sanitizedData
+    })
+    return res.json({ success: true, data: updated })
   } catch (err) {
     next(err)
   }
@@ -1132,24 +1135,18 @@ const deleteTreatmentPlan = async (req, res, next) => {
     }
 
     const { id } = req.params
+    const userClinicId = await resolveClinicIdFromReq(req)
 
-    let existingPlan = null
-    if (prisma.treatmentPlan) {
-      existingPlan = await prisma.treatmentPlan.findUnique({ where: { id } }).catch(() => null)
-      if (existingPlan) {
-        await prisma.treatmentPlan.delete({ where: { id } })
-        inMemoryTreatmentPlans = inMemoryTreatmentPlans.filter(p => p.id !== id)
-        return res.json({ success: true, message: 'Treatment plan deleted successfully' })
-      }
+    const existingPlan = await prisma.treatmentPlan.findUnique({ where: { id } }).catch(() => null)
+    if (!existingPlan) {
+      return res.status(404).json({ success: false, message: 'Treatment plan not found.' })
     }
 
-    const idx = inMemoryTreatmentPlans.findIndex(p => p.id === id)
-    if (idx !== -1) {
-      inMemoryTreatmentPlans = inMemoryTreatmentPlans.filter(p => p.id !== id)
-      return res.json({ success: true, message: 'Treatment plan deleted successfully' })
-    }
+    const denied = checkRecordClinicAccess(existingPlan.clinicId, userRole, userClinicId, 'treatment plan')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
 
-    return res.status(404).json({ success: false, message: 'Treatment plan not found.' })
+    await prisma.treatmentPlan.delete({ where: { id } })
+    return res.json({ success: true, message: 'Treatment plan deleted successfully' })
   } catch (err) {
     next(err)
   }
@@ -1157,27 +1154,28 @@ const deleteTreatmentPlan = async (req, res, next) => {
 
 const getPrescribedExercises = async (req, res, next) => {
   try {
-    let exercises = []
-    try {
-      if (prisma.prescribedExercise) {
-        let whereClause = {}
-        if (req.user?.role === 'PATIENT') {
-          const patient = await findOrCreatePatient(req.user)
-          const allowedPatientIds = [patient.id, patient.userId, req.user.id].filter(Boolean)
-
-          whereClause = {
-            patientId: { in: allowedPatientIds }
-          }
-        }
-
-        exercises = await prisma.prescribedExercise.findMany({
-          where: whereClause,
-          orderBy: { createdAt: 'desc' }
-        })
+    const userRole = normalizeRole(req.user?.role)
+    let whereClause = {}
+    if (userRole === 'PATIENT') {
+      const patient = await findOrCreatePatient(req.user)
+      const allowedPatientIds = [patient.id, patient.userId, req.user.id].filter(Boolean)
+      whereClause = {
+        patientId: { in: allowedPatientIds },
+        ...(patient.clinicId ? { OR: [{ clinicId: patient.clinicId }, { clinicId: null }] } : {}),
       }
-    } catch (dbErr) {
-      console.warn('DB prescribed exercises query notice:', dbErr.message)
+    } else {
+      const userClinicId = await resolveClinicIdFromReq(req)
+      if (!userClinicId && userRole !== 'SUPER_ADMIN') {
+        return res.json({ success: true, data: [] })
+      }
+      whereClause = userClinicId ? { clinicId: userClinicId } : {}
+      if (req.query?.patientId) whereClause.patientId = req.query.patientId
     }
+
+    const exercises = await prisma.prescribedExercise.findMany({
+      where: whereClause,
+      orderBy: { createdAt: 'desc' }
+    })
 
     res.json({ success: true, data: exercises })
   } catch (err) {
@@ -1187,38 +1185,50 @@ const getPrescribedExercises = async (req, res, next) => {
 
 const createPrescribedExercise = async (req, res, next) => {
   try {
-    const { name, reps, note, img } = req.body
-    const newEx = {
-      id: `ex_${Date.now()}`,
-      name: name || 'Custom Exercise',
-      reps: reps || '3 sets of 10 reps',
-      note: note || 'Perform with control.',
-      done: false,
-      img: img || 'https://images.unsplash.com/photo-1571019614242-c5c5dee9f50b?auto=format&fit=crop&q=80&w=200'
+    const userRole = normalizeRole(req.user?.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
+    if (!CLINICAL_GOAL_MUTATION_ROLES.includes(userRole)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: only clinicians/admins can prescribe exercises.' })
+    }
+    const { patientId, treatmentPlanId, name, sets, reps, frequency, instructions, note, img } = req.body
+    if (!patientId) {
+      return res.status(400).json({ success: false, message: 'patientId is required' })
+    }
+    const patient = await prisma.patient.findFirst({
+      where: { id: patientId, ...(userClinicId ? { clinicId: userClinicId } : {}) }
+    })
+    if (!patient) {
+      return res.status(404).json({ success: false, message: 'Patient not found in your clinic' })
     }
 
-    try {
-      if (prisma.prescribedExercise) {
-        const patient = await findOrCreatePatient(req.user)
-        const dbCreated = await prisma.prescribedExercise.create({
-          data: {
-            patientId: patient.id,
-            name: newEx.name,
-            reps: newEx.reps,
-            note: newEx.note,
-            done: false,
-            img: newEx.img
-          }
-        })
-        inMemoryExercises.unshift(dbCreated)
-        return res.json({ success: true, data: dbCreated })
+    const dbCreated = await prisma.prescribedExercise.create({
+      data: {
+        clinicId: patient.clinicId || userClinicId || null,
+        patientId: patient.id,
+        treatmentPlanId: treatmentPlanId || null,
+        name: name || 'Custom Exercise',
+        sets: parseInt(sets, 10) || 3,
+        reps: reps || '3 sets of 10 reps',
+        frequency: frequency || 'Daily',
+        instructions: instructions || note || 'Perform with control.',
+        note: note || instructions || 'Perform with control.',
+        done: false,
+        compliance: { viewed: false, started: false, completed: false },
+        img: img || null
       }
-    } catch (dbErr) {
-      // fallback
+    })
+
+    if (patient.userId) {
+      await createClinicNotification({
+        clinicId: patient.clinicId || userClinicId,
+        target: patient.userId,
+        title: 'New Exercise Prescribed',
+        message: `${dbCreated.name} (${dbCreated.reps}) was added to your exercise routine.`,
+        userId: req.user?.id || null,
+      })
     }
 
-    inMemoryExercises.unshift(newEx)
-    res.json({ success: true, data: newEx })
+    return res.status(201).json({ success: true, data: dbCreated })
   } catch (err) {
     next(err)
   }
@@ -1227,29 +1237,35 @@ const createPrescribedExercise = async (req, res, next) => {
 const togglePrescribedExercise = async (req, res, next) => {
   try {
     const { id } = req.params
-
-    try {
-      if (prisma.prescribedExercise) {
-        const existing = await prisma.prescribedExercise.findUnique({ where: { id } })
-        if (existing) {
-          const updated = await prisma.prescribedExercise.update({
-            where: { id },
-            data: { done: !existing.done }
-          })
-          return res.json({ success: true, data: updated })
-        }
+    const patient = await findOrCreatePatient(req.user)
+    const existing = await prisma.prescribedExercise.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Exercise not found' })
+    }
+    if (existing.patientId && existing.patientId !== patient.id && existing.patientId !== req.user?.id) {
+      return res.status(403).json({ success: false, message: 'Forbidden: exercise belongs to another patient' })
+    }
+    const nextDone = !existing.done
+    const currentComp = (existing.compliance && typeof existing.compliance === 'object') ? existing.compliance : {}
+    const updated = await prisma.prescribedExercise.update({
+      where: { id },
+      data: {
+        done: nextDone,
+        compliance: { ...currentComp, viewed: true, started: true, completed: nextDone },
       }
-    } catch (dbErr) {
-      // fallback
+    })
+
+    if (nextDone) {
+      await createClinicNotification({
+        clinicId: existing.clinicId || patient.clinicId,
+        target: 'PRACTITIONER',
+        title: 'Exercise Completed by Patient',
+        message: `${patient.fullName} completed "${existing.name}".`,
+        userId: req.user?.id || null,
+      })
     }
 
-    const idx = inMemoryExercises.findIndex(ex => String(ex.id) === String(id))
-    if (idx !== -1) {
-      inMemoryExercises[idx].done = !inMemoryExercises[idx].done
-      return res.json({ success: true, data: inMemoryExercises[idx] })
-    }
-
-    res.status(404).json({ success: false, message: 'Exercise not found' })
+    return res.json({ success: true, data: updated })
   } catch (err) {
     next(err)
   }
@@ -1258,19 +1274,16 @@ const togglePrescribedExercise = async (req, res, next) => {
 const deletePrescribedExercise = async (req, res, next) => {
   try {
     const { id } = req.params
-
-    try {
-      if (prisma.prescribedExercise) {
-        const existing = await prisma.prescribedExercise.findUnique({ where: { id } })
-        if (existing) {
-          await prisma.prescribedExercise.delete({ where: { id } })
-        }
-      }
-    } catch (dbErr) {
-      // fallback
+    const userRole = normalizeRole(req.user?.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
+    const existing = await prisma.prescribedExercise.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Exercise not found' })
     }
+    const denied = checkRecordClinicAccess(existing.clinicId, userRole, userClinicId, 'prescribed exercise')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
 
-    inMemoryExercises = inMemoryExercises.filter(ex => String(ex.id) !== String(id))
+    await prisma.prescribedExercise.delete({ where: { id } })
     res.json({ success: true, message: 'Exercise deleted successfully' })
   } catch (err) {
     next(err)
@@ -1291,34 +1304,40 @@ const getProgressOutcomes = async (req, res, next) => {
     let measures = []
     let allowedIds = []
 
+    const userRole = normalizeRole(req.user?.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
     try {
       if (prisma.patientProgressTrend && prisma.patientOutcomeMeasure) {
-        const patient = await findOrCreatePatient(req.user)
-        const allPatients = await prisma.patient.findMany({
-          select: { id: true, fullName: true, email: true, userId: true }
-        }).catch(() => [])
-
-        const pIds = new Set([
-          patient.id,
-          req.user.id,
-        ])
-        allPatients.forEach(p => {
-          if (
-            p.id === patient.id ||
-            p.userId === req.user.id ||
-            (p.email && req.user.email && p.email.toLowerCase() === req.user.email.toLowerCase())
-          ) {
-            pIds.add(p.id)
+        let trendWhere = {}
+        let measureWhere = {}
+        if (userRole === 'PATIENT') {
+          const patient = await findOrCreatePatient(req.user)
+          allowedIds = Array.from(new Set([patient.id, req.user.id].filter(Boolean)))
+          const clinicFilter = patient.clinicId ? { OR: [{ clinicId: patient.clinicId }, { clinicId: null }] } : {}
+          trendWhere = { patientId: { in: allowedIds }, ...clinicFilter }
+          measureWhere = { patientId: { in: allowedIds }, ...clinicFilter }
+        } else {
+          if (!userClinicId && userRole !== 'SUPER_ADMIN') {
+            return res.json({ success: true, data: { metrics: {}, trends: [], outcomeMeasures: [] } })
           }
-        })
-        allowedIds = Array.from(pIds).filter(Boolean)
+          const targetPatientId = req.query?.patientId || null
+          if (targetPatientId) allowedIds = [targetPatientId]
+          trendWhere = {
+            ...(userClinicId ? { clinicId: userClinicId } : {}),
+            ...(targetPatientId ? { patientId: targetPatientId } : {}),
+          }
+          measureWhere = {
+            ...(userClinicId ? { clinicId: userClinicId } : {}),
+            ...(targetPatientId ? { patientId: targetPatientId } : {}),
+          }
+        }
 
         trends = await prisma.patientProgressTrend.findMany({
-          where: { patientId: { in: allowedIds } },
+          where: trendWhere,
           orderBy: { createdAt: 'asc' }
         })
         measures = await prisma.patientOutcomeMeasure.findMany({
-          where: { patientId: { in: allowedIds } },
+          where: measureWhere,
           orderBy: { createdAt: 'asc' }
         })
       }
@@ -1369,15 +1388,6 @@ const getProgressOutcomes = async (req, res, next) => {
       )
     }
 
-    if (Array.isArray(inMemoryOutcomeMeasures) && inMemoryOutcomeMeasures.length > 0 && allowedIds.length > 0) {
-      const patientInMem = inMemoryOutcomeMeasures.filter(m => m.patientId && allowedIds.includes(m.patientId))
-      patientInMem.forEach(im => {
-        if (!measures.some(m => m.id === im.id || (m.name === im.name && m.score === im.score))) {
-          measures.unshift(im)
-        }
-      })
-    }
-
     // Live Exercise Compliance computation - isolated strictly to authenticated patient
     let completedExCount = 0
     let totalExCount = 0
@@ -1389,13 +1399,10 @@ const getProgressOutcomes = async (req, res, next) => {
           orderBy: { createdAt: 'desc' }
         }).catch(() => [])
       }
-      if ((!patientExercises || patientExercises.length === 0) && allowedIds.length > 0) {
-        patientExercises = inMemoryExercises.filter(e => e.patientId && allowedIds.includes(e.patientId))
-      }
       totalExCount = patientExercises.length
       completedExCount = patientExercises.filter(e => e.done).length
     } catch (e) {
-      // fallback
+      // ignore exercise count failure
     }
 
     const compPercent = totalExCount > 0 ? Math.round((completedExCount / totalExCount) * 100) : 0
@@ -1435,37 +1442,39 @@ const getProgressOutcomes = async (req, res, next) => {
 
 const createOutcomeMeasure = async (req, res, next) => {
   try {
-    const { name, type, prevScore, score, status, verifiedBy } = req.body
+    const { patientId: bodyPatientId, name, type, discipline, prevScore, score, targetGoal, status, verifiedBy } = req.body
+    const userRole = normalizeRole(req.user?.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
+    const targetPatient = bodyPatientId
+      ? await prisma.patient.findFirst({ where: { id: bodyPatientId, ...(userClinicId ? { clinicId: userClinicId } : {}) } })
+      : await findOrCreatePatient(req.user)
+
+    if (!targetPatient) {
+      return res.status(404).json({ success: false, message: 'Patient not found in your clinic' })
+    }
+    if (userRole !== 'SUPER_ADMIN' && userClinicId && targetPatient.clinicId && targetPatient.clinicId !== userClinicId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: patient belongs to another clinic' })
+    }
 
     const validStatuses = ['Improved', 'Stable', 'Declined', 'Not Tracked']
     const measureStatus = validStatuses.includes(status) ? status : 'Improved'
 
-    const newMeasure = {
-      id: `om_${Date.now()}`,
-      name: name || 'Custom Outcome Questionnaire',
-      type: type || 'Lumbar Spine',
-      prevScore: prevScore || '—',
-      score: score || '100% (Full Capacity)',
-      status: measureStatus,
-      verifiedBy: verifiedBy || 'Attending Practitioner',
-      verifiedAt: new Date().toISOString()
-    }
-
-    try {
-      if (prisma.patientOutcomeMeasure) {
-        const patient = await findOrCreatePatient(req.user)
-        const dbCreated = await prisma.patientOutcomeMeasure.create({
-          data: { ...newMeasure, patientId: patient.id }
-        })
-        inMemoryOutcomeMeasures.push(dbCreated)
-        return res.json({ success: true, data: dbCreated })
+    const dbCreated = await prisma.patientOutcomeMeasure.create({
+      data: {
+        clinicId: targetPatient.clinicId || userClinicId || null,
+        patientId: targetPatient.id,
+        name: name || 'Custom Outcome Questionnaire',
+        type: type || 'Lumbar Spine',
+        discipline: discipline || type || 'Physiotherapy',
+        prevScore: prevScore || '—',
+        score: score || '100% (Full Capacity)',
+        targetGoal: targetGoal || '0%',
+        status: measureStatus,
+        verifiedBy: verifiedBy || req.user?.name || 'Attending Practitioner',
+        verifiedAt: new Date()
       }
-    } catch (dbErr) {
-      // fallback
-    }
-
-    inMemoryOutcomeMeasures.push(newMeasure)
-    res.json({ success: true, data: newMeasure })
+    })
+    return res.status(201).json({ success: true, data: dbCreated })
   } catch (err) {
     next(err)
   }
@@ -1474,30 +1483,25 @@ const createOutcomeMeasure = async (req, res, next) => {
 const updateOutcomeMeasure = async (req, res, next) => {
   try {
     const { id } = req.params
-    const updateData = req.body
-
-    try {
-      if (prisma.patientOutcomeMeasure) {
-        const existing = await prisma.patientOutcomeMeasure.findUnique({ where: { id } })
-        if (existing) {
-          const updated = await prisma.patientOutcomeMeasure.update({
-            where: { id },
-            data: updateData
-          })
-          return res.json({ success: true, data: updated })
-        }
-      }
-    } catch (dbErr) {
-      // fallback
+    const userRole = normalizeRole(req.user?.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
+    const existing = await prisma.patientOutcomeMeasure.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Outcome measure not found' })
     }
+    const denied = checkRecordClinicAccess(existing.clinicId, userRole, userClinicId, 'outcome measure')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
 
-    const idx = inMemoryOutcomeMeasures.findIndex(m => m.id === id)
-    if (idx !== -1) {
-      inMemoryOutcomeMeasures[idx] = { ...inMemoryOutcomeMeasures[idx], ...updateData }
-      return res.json({ success: true, data: inMemoryOutcomeMeasures[idx] })
-    }
+    const updateData = { ...req.body }
+    delete updateData.id
+    delete updateData.clinicId
+    delete updateData.patientId
 
-    res.status(404).json({ success: false, message: 'Outcome measure not found' })
+    const updated = await prisma.patientOutcomeMeasure.update({
+      where: { id },
+      data: updateData
+    })
+    return res.json({ success: true, data: updated })
   } catch (err) {
     next(err)
   }
@@ -1506,19 +1510,16 @@ const updateOutcomeMeasure = async (req, res, next) => {
 const deleteOutcomeMeasure = async (req, res, next) => {
   try {
     const { id } = req.params
-
-    try {
-      if (prisma.patientOutcomeMeasure) {
-        const existing = await prisma.patientOutcomeMeasure.findUnique({ where: { id } })
-        if (existing) {
-          await prisma.patientOutcomeMeasure.delete({ where: { id } })
-        }
-      }
-    } catch (dbErr) {
-      // fallback
+    const userRole = normalizeRole(req.user?.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
+    const existing = await prisma.patientOutcomeMeasure.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Outcome measure not found' })
     }
+    const denied = checkRecordClinicAccess(existing.clinicId, userRole, userClinicId, 'outcome measure')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
 
-    inMemoryOutcomeMeasures = inMemoryOutcomeMeasures.filter(m => m.id !== id)
+    await prisma.patientOutcomeMeasure.delete({ where: { id } })
     res.json({ success: true, message: 'Outcome measure deleted successfully' })
   } catch (err) {
     next(err)
@@ -1527,35 +1528,30 @@ const deleteOutcomeMeasure = async (req, res, next) => {
 
 const createProgressTrend = async (req, res, next) => {
   try {
-    const { month, pain, function: fnVal, mobility } = req.body
+    const { patientId: bodyPatientId, month, pain, function: fnVal, mobility } = req.body
+    const userClinicId = await resolveClinicIdFromReq(req)
+    const targetPatient = bodyPatientId
+      ? await prisma.patient.findFirst({ where: { id: bodyPatientId, ...(userClinicId ? { clinicId: userClinicId } : {}) } })
+      : await findOrCreatePatient(req.user)
+    if (!targetPatient) {
+      return res.status(404).json({ success: false, message: 'Patient not found in your clinic' })
+    }
 
     const validatedPain = Math.max(0, Math.min(10, Number(pain) || 0))
     const validatedFunction = Math.max(0, Math.min(100, Number(fnVal) || 0))
     const validatedMobility = Math.max(0, Math.min(100, Number(mobility) || 0))
 
-    const newTrend = {
-      id: `tr_${Date.now()}`,
-      month: month || 'Jul',
-      pain: validatedPain,
-      function: validatedFunction,
-      mobility: validatedMobility
-    }
-
-    try {
-      if (prisma.patientProgressTrend) {
-        const patient = await findOrCreatePatient(req.user)
-        const dbCreated = await prisma.patientProgressTrend.create({
-          data: { ...newTrend, patientId: patient.id }
-        })
-        inMemoryOutcomesData.push(dbCreated)
-        return res.json({ success: true, data: dbCreated })
+    const dbCreated = await prisma.patientProgressTrend.create({
+      data: {
+        clinicId: targetPatient.clinicId || userClinicId || null,
+        patientId: targetPatient.id,
+        month: month || 'Jul',
+        pain: validatedPain,
+        function: validatedFunction,
+        mobility: validatedMobility
       }
-    } catch (dbErr) {
-      // fallback
-    }
-
-    inMemoryOutcomesData.push(newTrend)
-    res.json({ success: true, data: newTrend })
+    })
+    return res.status(201).json({ success: true, data: dbCreated })
   } catch (err) {
     next(err)
   }
@@ -1564,30 +1560,25 @@ const createProgressTrend = async (req, res, next) => {
 const updateProgressTrend = async (req, res, next) => {
   try {
     const { id } = req.params
-    const updateData = req.body
-
-    try {
-      if (prisma.patientProgressTrend) {
-        const existing = await prisma.patientProgressTrend.findUnique({ where: { id } })
-        if (existing) {
-          const updated = await prisma.patientProgressTrend.update({
-            where: { id },
-            data: updateData
-          })
-          return res.json({ success: true, data: updated })
-        }
-      }
-    } catch (dbErr) {
-      // fallback
+    const userRole = normalizeRole(req.user?.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
+    const existing = await prisma.patientProgressTrend.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Progress trend not found' })
     }
+    const denied = checkRecordClinicAccess(existing.clinicId, userRole, userClinicId, 'progress trend')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
 
-    const idx = inMemoryOutcomesData.findIndex(t => t.id === id)
-    if (idx !== -1) {
-      inMemoryOutcomesData[idx] = { ...inMemoryOutcomesData[idx], ...updateData }
-      return res.json({ success: true, data: inMemoryOutcomesData[idx] })
-    }
+    const updateData = { ...req.body }
+    delete updateData.id
+    delete updateData.clinicId
+    delete updateData.patientId
 
-    res.status(404).json({ success: false, message: 'Progress trend not found' })
+    const updated = await prisma.patientProgressTrend.update({
+      where: { id },
+      data: updateData
+    })
+    return res.json({ success: true, data: updated })
   } catch (err) {
     next(err)
   }
@@ -1596,19 +1587,16 @@ const updateProgressTrend = async (req, res, next) => {
 const deleteProgressTrend = async (req, res, next) => {
   try {
     const { id } = req.params
-
-    try {
-      if (prisma.patientProgressTrend) {
-        const existing = await prisma.patientProgressTrend.findUnique({ where: { id } })
-        if (existing) {
-          await prisma.patientProgressTrend.delete({ where: { id } })
-        }
-      }
-    } catch (dbErr) {
-      // fallback
+    const userRole = normalizeRole(req.user?.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
+    const existing = await prisma.patientProgressTrend.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Progress trend not found' })
     }
+    const denied = checkRecordClinicAccess(existing.clinicId, userRole, userClinicId, 'progress trend')
+    if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
 
-    inMemoryOutcomesData = inMemoryOutcomesData.filter(t => t.id !== id)
+    await prisma.patientProgressTrend.delete({ where: { id } })
     res.json({ success: true, message: 'Progress trend deleted successfully' })
   } catch (err) {
     next(err)
@@ -1670,50 +1658,36 @@ const getFormsAndDocuments = async (req, res, next) => {
       const patientClinicId = patient.clinicId || req.user?.clinicId || null
 
       if (prisma.patientForm) {
-        const rawForms = await prisma.patientForm.findMany({
+        forms = await prisma.patientForm.findMany({
+          where: {
+            patientId: patient.id,
+            ...(patientClinicId ? { OR: [{ clinicId: patientClinicId }, { clinicId: null }] } : {}),
+          },
           orderBy: { createdAt: 'asc' }
         }).catch(() => [])
-
-        forms = rawForms.filter(f => {
-          if (patientClinicId && f.clinicId && f.clinicId !== patientClinicId) return false
-          if (f.patientId && f.patientId === patient.id) return true
-          const formPatient = (f.patientName || '').trim().toLowerCase()
-          return Boolean(patientNameQuery && formPatient === patientNameQuery)
-        })
       }
 
       if (prisma.document) {
         const rawDocs = await prisma.document.findMany({
+          where: {
+            ...(patientClinicId ? { OR: [{ clinicId: patientClinicId }, { clinicId: null }] } : {}),
+          },
           orderBy: { createdAt: 'desc' }
         }).catch(() => [])
 
         docs = rawDocs.filter(d => {
-          // Multi-tenant clinic boundary: patient can only access docs from their clinic
           if (patientClinicId && d.clinicId && d.clinicId !== patientClinicId) {
             return false
           }
-
-          // Strict ownership: document explicitly assigned to this patient
           if (d.patientId) {
             return d.patientId === patient.id
           }
-
-          // Legacy/unassigned records without patientId:
-          // Must match patientName exactly (case-insensitive normalized), NOT broad substring inclusion
           const docPatient = (d.patientName || '').trim().toLowerCase()
-          if (docPatient && docPatient === patientNameQuery) {
-            return true
-          }
-
-          return false
+          return Boolean(docPatient && docPatient === patientNameQuery)
         })
       }
     } catch (dbErr) {
       console.warn('DB forms and documents query notice:', dbErr.message)
-    }
-
-    if (forms.length === 0) {
-      forms = [...inMemoryForms]
     }
 
     const formattedDocs = docs.map(d => {
@@ -1773,35 +1747,45 @@ const submitPatientForm = async (req, res, next) => {
   try {
     const { id } = req.params
     const { formData } = req.body
+    const patient = await findOrCreatePatient(req.user)
+    const patientClinicId = patient.clinicId || req.user?.clinicId || null
 
-    let existing = null
-    try {
-      if (prisma.patientForm) {
-        existing = await prisma.patientForm.findUnique({ where: { id } }).catch(() => null)
-        if (existing) {
-          await prisma.patientForm.update({
-            where: { id },
-            data: {
-              status: 'Completed',
-              formData: formData || {},
-              submittedAt: new Date()
-            }
-          })
-        }
+    const existing = await prisma.patientForm.findUnique({ where: { id } }).catch(() => null)
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Form not found' })
+    }
+    if (existing.patientId && existing.patientId !== patient.id) {
+      return res.status(403).json({ success: false, message: 'Forbidden: cannot submit another patient\'s form' })
+    }
+    if (patientClinicId && existing.clinicId && existing.clinicId !== patientClinicId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: form belongs to another clinic' })
+    }
+
+    if (Array.isArray(existing.questions)) {
+      const missingReq = existing.questions.filter((q) => {
+        if (!q?.required) return false
+        const key = q.id || q.name || q.label
+        const val = formData?.[key]
+        return val === undefined || val === null || String(val).trim() === ''
+      })
+      if (missingReq.length > 0) {
+        return res.status(400).json({
+          success: false,
+          message: `Required field missing: ${missingReq[0].label || missingReq[0].id || 'required question'}`
+        })
       }
-    } catch (dbErr) {
-      // fallback
     }
 
-    const idx = inMemoryForms.findIndex(f => f.id === id)
-    if (idx !== -1) {
-      inMemoryForms[idx].status = 'Completed'
-      inMemoryForms[idx].formData = formData || {}
-      existing = inMemoryForms[idx]
-    }
+    const updatedForm = await prisma.patientForm.update({
+      where: { id },
+      data: {
+        status: 'Completed',
+        formData: formData || {},
+        submittedAt: new Date()
+      }
+    })
 
-    // Auto-create/sync Outcome Measure into database
-    const formName = existing?.name || 'Standardised Self-Assessment Questionnaire'
+    const formName = updatedForm.name || 'Standardised Self-Assessment Questionnaire'
     let calculatedScore = formData?.calculatedScore
     if (!calculatedScore && formData?.totalScore !== undefined) {
       calculatedScore = `${formData.totalScore}%`
@@ -1814,46 +1798,35 @@ const submitPatientForm = async (req, res, next) => {
       calculatedScore = '0%'
     }
 
-    const patient = await findOrCreatePatient(req.user)
-
-    try {
-      if (prisma.patientOutcomeMeasure) {
-        await prisma.patientOutcomeMeasure.create({
-          data: {
-            patientId: patient.id,
-            name: formName,
-            type: existing?.discipline || 'Physiotherapy',
-            prevScore: formData?.baseline || '36% (Intake)',
-            score: calculatedScore,
-            targetGoal: '0%',
-            status: 'Improved',
-            verifiedBy: 'Patient Self-Assessment (Verified)',
-            verifiedAt: new Date()
-          }
-        }).catch(() => null)
-      }
-    } catch (e) {
-      console.warn('Auto outcome measure create notice:', e.message)
+    if (prisma.patientOutcomeMeasure) {
+      await prisma.patientOutcomeMeasure.create({
+        data: {
+          clinicId: updatedForm.clinicId || patientClinicId || null,
+          patientId: patient.id,
+          name: formName,
+          type: updatedForm.discipline || 'Physiotherapy',
+          discipline: updatedForm.discipline || 'Physiotherapy',
+          prevScore: formData?.baseline || '36% (Intake)',
+          score: calculatedScore,
+          targetGoal: '0%',
+          status: 'Improved',
+          verifiedBy: 'Patient Self-Assessment (Verified)',
+          verifiedAt: new Date()
+        }
+      }).catch(() => null)
     }
 
-    const outcomeEntry = {
-      id: `om_${Date.now()}`,
-      patientId: patient.id,
-      name: formName,
-      type: existing?.discipline || 'Physiotherapy',
-      prevScore: formData?.baseline || '36% (Intake)',
-      score: calculatedScore,
-      targetGoal: '0%',
-      status: 'Improved',
-      isPublishedToPortal: true,
-      verifiedBy: 'Patient Self-Assessment (Verified)',
-      createdAt: new Date().toISOString()
-    }
-    inMemoryOutcomeMeasures.unshift(outcomeEntry)
+    await createClinicNotification({
+      clinicId: updatedForm.clinicId || patientClinicId,
+      target: 'PRACTITIONER',
+      title: 'Patient Form Submitted',
+      message: `${patient.fullName} completed and submitted "${formName}" (Score: ${calculatedScore}).`,
+      userId: req.user?.id || null,
+    })
 
     res.json({
       success: true,
-      data: existing || { id, status: 'Completed', formData },
+      data: updatedForm,
       message: 'Self-assessment submitted and automatically synced to outcome measures!'
     })
   } catch (err) {
@@ -1917,7 +1890,13 @@ const uploadPatientDocument = async (req, res, next) => {
           }
         })
         const resultDoc = { ...dbCreated, size: newDoc.size }
-        inMemoryDocuments.unshift(resultDoc)
+        await createClinicNotification({
+          clinicId: patientClinicId,
+          target: 'PRACTITIONER',
+          title: 'Patient Document Uploaded',
+          message: `${patient.fullName || 'Patient'} uploaded "${newDoc.name}".`,
+          type: 'info'
+        })
         return res.json({ success: true, data: resultDoc })
       }
     } catch (dbErr) {
@@ -1934,19 +1913,21 @@ const uploadPatientDocument = async (req, res, next) => {
 const deletePatientDocument = async (req, res, next) => {
   try {
     const { id } = req.params
+    const patient = await findOrCreatePatient(req.user)
+    const patientClinicId = patient.clinicId || req.user?.clinicId || null
 
-    try {
-      if (prisma.document) {
-        const existing = await prisma.document.findUnique({ where: { id } })
-        if (existing) {
-          await prisma.document.delete({ where: { id } })
-        }
-      }
-    } catch (dbErr) {
-      // fallback
+    const existing = await prisma.document.findUnique({ where: { id } }).catch(() => null)
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Document not found' })
+    }
+    if (patientClinicId && existing.clinicId && existing.clinicId !== patientClinicId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: document belongs to another clinic' })
+    }
+    if (existing.patientId && existing.patientId !== patient.id) {
+      return res.status(403).json({ success: false, message: 'Forbidden: cannot delete another patient\'s document' })
     }
 
-    inMemoryDocuments = inMemoryDocuments.filter(d => String(d.id) !== String(id))
+    await prisma.document.delete({ where: { id } })
     res.json({ success: true, message: 'Document deleted successfully' })
   } catch (err) {
     next(err)
@@ -2298,6 +2279,30 @@ const createPatientClaim = async (req, res, next) => {
 
     const count = await prisma.patientClaim.count().catch(() => 0)
     const displayId = `CLM-${String(count + 1).padStart(6, '0')}`
+    const claimNumericAmount = amount !== undefined && amount !== null && amount !== ''
+      ? parseMoneyValue(amount)
+      : (resolvedInvoice ? Number(resolvedInvoice.amount || 0) : 150.00)
+
+    const { fundingAccountId } = req.body
+    let targetFundingAccount = null
+    if (fundingAccountId && prisma.patientFundingAccount) {
+      targetFundingAccount = await prisma.patientFundingAccount.findFirst({
+        where: { id: fundingAccountId }
+      })
+      if (!targetFundingAccount) {
+        return res.status(404).json({ success: false, message: 'Funding account not found' })
+      }
+      if (targetFundingAccount.patientId && targetFundingAccount.patientId !== patient.id) {
+        return res.status(403).json({ success: false, message: 'Forbidden: funding account belongs to another patient' })
+      }
+      if (patient.clinicId && targetFundingAccount.clinicId && targetFundingAccount.clinicId !== patient.clinicId) {
+        return res.status(403).json({ success: false, message: 'Forbidden: funding account belongs to another clinic' })
+      }
+      const remVal = parseMoneyValue(targetFundingAccount.remaining)
+      if (claimNumericAmount > remVal) {
+        return res.status(400).json({ success: false, message: `Insufficient funding account balance (${formatMoneyValue(remVal)} remaining)` })
+      }
+    }
 
     const newClaim = {
       displayId,
@@ -2307,27 +2312,41 @@ const createPatientClaim = async (req, res, next) => {
       invoiceNumber: resolvedInvoiceNumber,
       service: service || resolvedInvoice?.service || 'Allied Health Therapy Session',
       date: date || resolvedInvoice?.issueDate || new Date().toISOString().split('T')[0],
-      amount: amount ? (amount.startsWith('$') ? amount : `$${amount}`) : (resolvedInvoice ? `$${Number(resolvedInvoice.amount || 0).toFixed(2)}` : '$150.00'),
-      funding: funding || 'NDIS',
+      amount: formatMoneyValue(claimNumericAmount),
+      funding: funding || targetFundingAccount?.name || 'NDIS',
       status: status || 'Processing' // Preserve legitimate status, do not automatically approve
     }
 
-    try {
-      if (prisma.patientClaim) {
-        const dbCreated = await prisma.patientClaim.create({
-          data: newClaim,
-          include: { invoice: true }
+    if (prisma.patientClaim) {
+      const dbCreated = await prisma.patientClaim.create({
+        data: newClaim,
+        include: { invoice: true }
+      })
+      if (targetFundingAccount && prisma.patientFundingAccount) {
+        const totalVal = parseMoneyValue(targetFundingAccount.total)
+        const nextUsed = parseMoneyValue(targetFundingAccount.used) + claimNumericAmount
+        const nextRemaining = Math.max(0, totalVal - nextUsed)
+        const nextPercent = totalVal > 0 ? Math.min(100, Math.round((nextUsed / totalVal) * 100)) : 0
+        await prisma.patientFundingAccount.update({
+          where: { id: targetFundingAccount.id },
+          data: {
+            used: formatMoneyValue(nextUsed),
+            remaining: formatMoneyValue(nextRemaining),
+            percent: nextPercent
+          }
         })
-        inMemoryClaimsHistory.unshift(dbCreated)
-        return res.json({ success: true, data: dbCreated })
       }
-    } catch (dbErr) {
-      console.warn('DB create patient claim notice:', dbErr.message)
+      await createClinicNotification({
+        clinicId: newClaim.clinicId,
+        target: 'CLINIC_ADMIN',
+        title: 'Funding Claim Submitted',
+        message: `${patient.fullName || 'Patient'} submitted claim ${displayId} (${newClaim.amount}) via ${newClaim.funding}.`,
+        type: 'info'
+      })
+      return res.json({ success: true, data: dbCreated })
     }
 
-    const memoryItem = { ...newClaim, id: displayId }
-    inMemoryClaimsHistory.unshift(memoryItem)
-    res.json({ success: true, data: memoryItem })
+    return res.status(503).json({ success: false, message: 'Claims database model unavailable' })
   } catch (err) {
     next(err)
   }
@@ -2518,34 +2537,37 @@ const deletePatientClaim = async (req, res, next) => {
 
 const createFundingAccount = async (req, res, next) => {
   try {
-    const { type, remaining, total, expiry } = req.body
+    const { type, remaining, used, total, expiry, status, patientId: bodyPatientId } = req.body
+    const userRole = normalizeRole(req.user?.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
 
-    const newAccount = {
-      id: `fa_${Date.now()}`,
-      type: type || 'Private Health Cover',
-      remaining: remaining || '$1,500.00',
-      percent: 50,
-      status: 'Active',
-      used: '$1,500.00',
-      total: total || '$3,000.00',
-      expiry: expiry || '31 Dec 2026'
+    const targetPatient = (bodyPatientId && CLINICAL_GOAL_MUTATION_ROLES.includes(userRole))
+      ? await prisma.patient.findFirst({ where: { id: bodyPatientId, ...(userClinicId ? { clinicId: userClinicId } : {}) } })
+      : await findOrCreatePatient(req.user)
+
+    if (!targetPatient) {
+      return res.status(404).json({ success: false, message: 'Patient not found in your clinic' })
     }
 
-    try {
-      if (prisma.patientFundingAccount) {
-        const patient = await findOrCreatePatient(req.user)
-        const dbCreated = await prisma.patientFundingAccount.create({
-          data: { ...newAccount, patientId: patient.id }
-        })
-        inMemoryFundingAccounts.push(dbCreated)
-        return res.json({ success: true, data: dbCreated })
+    const totalNum = parseMoneyValue(total) || 3000
+    const usedNum = used !== undefined ? Math.max(0, parseMoneyValue(used)) : (remaining !== undefined ? Math.max(0, totalNum - parseMoneyValue(remaining)) : 0)
+    const remainingNum = Math.max(0, totalNum - usedNum)
+    const percentVal = totalNum > 0 ? Math.min(100, Math.round((usedNum / totalNum) * 100)) : 0
+
+    const dbCreated = await prisma.patientFundingAccount.create({
+      data: {
+        clinicId: targetPatient.clinicId || userClinicId || null,
+        patientId: targetPatient.id,
+        type: type || 'Private Health Cover',
+        total: formatMoneyValue(totalNum),
+        used: formatMoneyValue(usedNum),
+        remaining: formatMoneyValue(remainingNum),
+        percent: percentVal,
+        status: status || (remainingNum <= 0 ? 'Exhausted' : 'Active'),
+        expiry: expiry || '31 Dec 2026'
       }
-    } catch (dbErr) {
-      // fallback
-    }
-
-    inMemoryFundingAccounts.push(newAccount)
-    res.json({ success: true, data: newAccount })
+    })
+    return res.status(201).json({ success: true, data: dbCreated })
   } catch (err) {
     next(err)
   }
@@ -2554,30 +2576,56 @@ const createFundingAccount = async (req, res, next) => {
 const updateFundingAccount = async (req, res, next) => {
   try {
     const { id } = req.params
-    const updateData = req.body
+    const userRole = normalizeRole(req.user?.role)
+    const userClinicId = await resolveClinicIdFromReq(req)
+    const existing = await prisma.patientFundingAccount.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Funding account not found' })
+    }
 
-    try {
-      if (prisma.patientFundingAccount) {
-        const existing = await prisma.patientFundingAccount.findUnique({ where: { id } })
-        if (existing) {
-          const updated = await prisma.patientFundingAccount.update({
-            where: { id },
-            data: updateData
-          })
-          return res.json({ success: true, data: updated })
-        }
+    if (userRole === 'PATIENT') {
+      const patient = await findOrCreatePatient(req.user)
+      if (existing.patientId && existing.patientId !== patient.id) {
+        return res.status(403).json({ success: false, message: 'Forbidden: funding account belongs to another patient' })
       }
-    } catch (dbErr) {
-      // fallback
+    } else {
+      const denied = checkRecordClinicAccess(existing.clinicId, userRole, userClinicId, 'funding account')
+      if (denied) return res.status(denied.status).json({ success: false, message: denied.message })
     }
 
-    const idx = inMemoryFundingAccounts.findIndex(fa => fa.id === id)
-    if (idx !== -1) {
-      inMemoryFundingAccounts[idx] = { ...inMemoryFundingAccounts[idx], ...updateData }
-      return res.json({ success: true, data: inMemoryFundingAccounts[idx] })
+    const { type, total, used, remaining, deductAmount, expiry, status } = req.body
+    const currentTotal = total !== undefined ? parseMoneyValue(total) : parseMoneyValue(existing.total)
+    let nextUsed = used !== undefined ? parseMoneyValue(used) : parseMoneyValue(existing.used)
+    if (deductAmount !== undefined) {
+      const deduct = parseMoneyValue(deductAmount)
+      if (deduct < 0) {
+        return res.status(400).json({ success: false, message: 'Deduction amount must be non-negative' })
+      }
+      const currentRemaining = Math.max(0, currentTotal - nextUsed)
+      if (deduct > currentRemaining) {
+        return res.status(400).json({ success: false, message: `Insufficient funding balance ($${currentRemaining.toFixed(2)} available)` })
+      }
+      nextUsed += deduct
+    } else if (remaining !== undefined && used === undefined) {
+      nextUsed = Math.max(0, currentTotal - parseMoneyValue(remaining))
     }
 
-    res.status(404).json({ success: false, message: 'Funding account not found' })
+    const nextRemaining = Math.max(0, currentTotal - nextUsed)
+    const nextPercent = currentTotal > 0 ? Math.min(100, Math.round((nextUsed / currentTotal) * 100)) : 0
+
+    const updated = await prisma.patientFundingAccount.update({
+      where: { id },
+      data: {
+        ...(type !== undefined && { type }),
+        ...(expiry !== undefined && { expiry }),
+        total: formatMoneyValue(currentTotal),
+        used: formatMoneyValue(nextUsed),
+        remaining: formatMoneyValue(nextRemaining),
+        percent: nextPercent,
+        status: status || (nextRemaining <= 0 ? 'Exhausted' : 'Active'),
+      }
+    })
+    return res.json({ success: true, data: updated })
   } catch (err) {
     next(err)
   }
@@ -2591,79 +2639,19 @@ let inMemoryPendingShareRequests = []
 
 const getHealthShares = async (req, res, next) => {
   try {
-    let activeShares = []
-    let pendingRequests = []
+    const patient = await findOrCreatePatient(req.user)
+    const allShares = await prisma.patientHealthShare.findMany({
+      where: { patientId: patient.id },
+      orderBy: { createdAt: 'desc' }
+    }).catch(() => [])
 
-    try {
-      if (prisma.patientHealthShare) {
-        const patient = await findOrCreatePatient(req.user)
-        const allShares = await prisma.patientHealthShare.findMany({
-          where: { OR: [{ patientId: patient.id }, { patientId: null }] },
-          orderBy: { createdAt: 'desc' }
-        })
+    const activeShares = allShares.filter(s => s.status === 'Active')
+    const pendingRequests = allShares.filter(s => s.status === 'Pending')
 
-        if (!allShares || allShares.length === 0) {
-          const defaultActive = [
-            { clinic: 'Metro Rehab Centre', practitioner: 'All Registered Clinicians', level: 'Full Medical & Treatment Access', grantedDate: '10 Jan 2026' },
-            { clinic: 'East Melbourne Specialist Clinic', practitioner: 'Dr. Robert Vance', level: 'Limited Progress Notes Only', grantedDate: '01 Feb 2026' }
-          ]
-          const defaultPending = [
-            { clinic: 'Footscray Allied Health', practitioner: 'Dr. Michael Chang', level: 'Imaging & Progress Notes', grantedDate: 'Yesterday' }
-          ]
-
-          for (const s of defaultActive) {
-            const created = await prisma.patientHealthShare.create({
-              data: {
-                patientId: patient.id,
-                clinic: s.clinic,
-                practitioner: s.practitioner,
-                level: s.level,
-                status: 'Active',
-                grantedDate: s.grantedDate
-              }
-            }).catch(() => null)
-            if (created) activeShares.push(created)
-          }
-
-          for (const pr of defaultPending) {
-            const created = await prisma.patientHealthShare.create({
-              data: {
-                patientId: patient.id,
-                clinic: pr.clinic,
-                practitioner: pr.practitioner,
-                level: pr.level,
-                status: 'Pending',
-                grantedDate: pr.grantedDate
-              }
-            }).catch(() => null)
-            if (created) pendingRequests.push(created)
-          }
-        } else {
-          activeShares = allShares.filter(s => s.status === 'Active')
-          pendingRequests = allShares.filter(s => s.status === 'Pending')
-        }
-      } else {
-        activeShares = inMemoryActiveShares
-        pendingRequests = inMemoryPendingShareRequests
-      }
-    } catch (dbErr) {
-      activeShares = inMemoryActiveShares
-      pendingRequests = inMemoryPendingShareRequests
-    }
-
-    let availableClinics = []
-    try {
-      if (prisma.clinic) {
-        const dbClinics = await prisma.clinic.findMany({
-          select: { name: true }
-        }).catch(() => [])
-        availableClinics = dbClinics.map(c => c.name).filter(Boolean)
-      }
-    } catch (err) {}
-
-    if (availableClinics.length === 0) {
-      availableClinics = ['Metro Rehab Centre', 'Footscray Physio & Ortho', 'East Melbourne Specialist Clinic']
-    }
+    const dbClinics = prisma.clinic
+      ? await prisma.clinic.findMany({ where: { status: 'Active' }, select: { name: true } }).catch(() => [])
+      : []
+    const availableClinics = dbClinics.map(c => c.name).filter(Boolean)
 
     res.json({
       success: true,
@@ -2680,39 +2668,33 @@ const getHealthShares = async (req, res, next) => {
 
 const grantHealthShare = async (req, res, next) => {
   try {
-    const { clinic, level } = req.body
-
-    const newShare = {
-      id: `hs_${Date.now()}`,
-      clinic: clinic || 'Metro Rehab Centre',
-      practitioner: 'All Registered Providers',
-      level: level || 'Limited Access',
-      status: 'Active',
-      grantedDate: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+    const { clinic, practitioner, level } = req.body
+    if (!clinic || !String(clinic).trim()) {
+      return res.status(400).json({ success: false, message: 'Clinic name is required to grant access' })
     }
 
-    try {
-      if (prisma.patientHealthShare) {
-        const patient = await findOrCreatePatient(req.user)
-        const dbCreated = await prisma.patientHealthShare.create({
-          data: {
-            patientId: patient.id,
-            clinic: newShare.clinic,
-            practitioner: newShare.practitioner,
-            level: newShare.level,
-            status: 'Active',
-            grantedDate: newShare.grantedDate
-          }
-        })
-        inMemoryActiveShares.push(dbCreated)
-        return res.json({ success: true, data: dbCreated })
+    const patient = await findOrCreatePatient(req.user)
+    const dbCreated = await prisma.patientHealthShare.create({
+      data: {
+        clinicId: patient.clinicId || null,
+        patientId: patient.id,
+        clinic: String(clinic).trim(),
+        practitioner: practitioner || 'All Registered Providers',
+        level: level || 'Limited Access',
+        status: 'Active',
+        grantedDate: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
       }
-    } catch (dbErr) {
-      // fallback
-    }
+    })
 
-    inMemoryActiveShares.push(newShare)
-    res.json({ success: true, data: newShare })
+    await createClinicNotification({
+      clinicId: patient.clinicId,
+      target: 'CLINIC_ADMIN',
+      title: 'Patient Record Access Granted',
+      message: `${patient.fullName} granted ${dbCreated.level} access to ${dbCreated.clinic}.`,
+      userId: req.user?.id || null,
+    })
+
+    return res.status(201).json({ success: true, data: dbCreated })
   } catch (err) {
     next(err)
   }
@@ -2721,31 +2703,20 @@ const grantHealthShare = async (req, res, next) => {
 const approveHealthShareRequest = async (req, res, next) => {
   try {
     const { id } = req.params
-
-    try {
-      if (prisma.patientHealthShare) {
-        const existing = await prisma.patientHealthShare.findUnique({ where: { id } })
-        if (existing) {
-          const updated = await prisma.patientHealthShare.update({
-            where: { id },
-            data: { status: 'Active' }
-          })
-          return res.json({ success: true, data: updated })
-        }
-      }
-    } catch (dbErr) {
-      // fallback
+    const patient = await findOrCreatePatient(req.user)
+    const existing = await prisma.patientHealthShare.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Share request not found' })
+    }
+    if (existing.patientId && existing.patientId !== patient.id) {
+      return res.status(403).json({ success: false, message: 'Forbidden: share request belongs to another patient' })
     }
 
-    const reqIdx = inMemoryPendingShareRequests.findIndex(r => r.id === id)
-    if (reqIdx !== -1) {
-      const approved = { ...inMemoryPendingShareRequests[reqIdx], status: 'Active' }
-      inMemoryPendingShareRequests.splice(reqIdx, 1)
-      inMemoryActiveShares.push(approved)
-      return res.json({ success: true, data: approved })
-    }
-
-    res.status(404).json({ success: false, message: 'Share request not found' })
+    const updated = await prisma.patientHealthShare.update({
+      where: { id },
+      data: { status: 'Active' }
+    })
+    return res.json({ success: true, data: updated })
   } catch (err) {
     next(err)
   }
@@ -2754,22 +2725,19 @@ const approveHealthShareRequest = async (req, res, next) => {
 const denyHealthShareRequest = async (req, res, next) => {
   try {
     const { id } = req.params
-
-    try {
-      if (prisma.patientHealthShare) {
-        const existing = await prisma.patientHealthShare.findUnique({ where: { id } })
-        if (existing) {
-          await prisma.patientHealthShare.update({
-            where: { id },
-            data: { status: 'Denied' }
-          })
-        }
-      }
-    } catch (dbErr) {
-      // fallback
+    const patient = await findOrCreatePatient(req.user)
+    const existing = await prisma.patientHealthShare.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Share request not found' })
+    }
+    if (existing.patientId && existing.patientId !== patient.id) {
+      return res.status(403).json({ success: false, message: 'Forbidden: share request belongs to another patient' })
     }
 
-    inMemoryPendingShareRequests = inMemoryPendingShareRequests.filter(r => r.id !== id)
+    await prisma.patientHealthShare.update({
+      where: { id },
+      data: { status: 'Denied' }
+    })
     res.json({ success: true, message: 'Access request denied' })
   } catch (err) {
     next(err)
@@ -2779,22 +2747,28 @@ const denyHealthShareRequest = async (req, res, next) => {
 const revokeHealthShare = async (req, res, next) => {
   try {
     const { id } = req.params
-
-    try {
-      if (prisma.patientHealthShare) {
-        const existing = await prisma.patientHealthShare.findUnique({ where: { id } })
-        if (existing) {
-          await prisma.patientHealthShare.update({
-            where: { id },
-            data: { status: 'Revoked' }
-          })
-        }
-      }
-    } catch (dbErr) {
-      // fallback
+    const patient = await findOrCreatePatient(req.user)
+    const existing = await prisma.patientHealthShare.findUnique({ where: { id } })
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Health share record not found' })
+    }
+    if (existing.patientId && existing.patientId !== patient.id) {
+      return res.status(403).json({ success: false, message: 'Forbidden: cannot revoke another patient\'s share access' })
     }
 
-    inMemoryActiveShares = inMemoryActiveShares.filter(s => String(s.id) !== String(id))
+    await prisma.patientHealthShare.update({
+      where: { id },
+      data: { status: 'Revoked' }
+    })
+
+    await createClinicNotification({
+      clinicId: patient.clinicId,
+      target: 'CLINIC_ADMIN',
+      title: 'Health Record Share Revoked',
+      message: `${patient.fullName} revoked health record sharing access for ${existing.clinic}.`,
+      userId: req.user?.id || null,
+    })
+
     res.json({ success: true, message: 'Share access revoked' })
   } catch (err) {
     next(err)
@@ -3084,6 +3058,7 @@ const createPatientInvoice = async (req, res, next) => {
 
     const count = await prisma.invoice.count().catch(() => 0)
     const displayId = `INV-${String(count + 1).padStart(6, '0')}`
+    const parsedAmount = amount ? Number(amount) : 120.00
 
     const newInv = {
       displayId,
@@ -3093,33 +3068,33 @@ const createPatientInvoice = async (req, res, next) => {
       patientName: patient.fullName || 'Patient',
       clientName: patient.fullName || 'Patient',
       patientId: patient.id,
-      amount: amount ? Number(amount) : 120.00,
-      due: 0,
+      clinicId: patient.clinicId || req.user?.clinicId || null,
+      amount: parsedAmount,
+      due: parsedAmount,
       status: 'Unpaid',
       dueDate: due || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
     }
 
-    try {
-      if (prisma.invoice) {
-        const dbCreated = await prisma.invoice.create({
-          data: newInv
-        })
-        return res.json({
-          success: true,
-          data: {
-            ...dbCreated,
-            id: dbCreated.displayId || dbCreated.invoiceNumber || dbCreated.id,
-            practitioner: dbCreated.practitionerName,
-            due: dbCreated.dueDate
-          }
-        })
+    const dbCreated = await prisma.invoice.create({
+      data: newInv
+    })
+    await createClinicNotification({
+      clinicId: newInv.clinicId,
+      userId: patient.userId || req.user?.id || null,
+      target: 'PATIENT',
+      title: 'New Invoice Created',
+      message: `Invoice ${displayId} for ${newInv.service} (${formatMoneyValue(parsedAmount)}) is due on ${newInv.dueDate}.`,
+      type: 'info'
+    })
+    return res.json({
+      success: true,
+      data: {
+        ...dbCreated,
+        id: dbCreated.displayId || dbCreated.invoiceNumber || dbCreated.id,
+        practitioner: dbCreated.practitionerName,
+        due: dbCreated.dueDate
       }
-    } catch (dbErr) {
-      console.warn('DB create invoice notice:', dbErr.message)
-    }
-
-    inMemoryPatientInvoices.unshift({ ...newInv, id: displayId, practitioner: newInv.practitionerName, due: newInv.dueDate })
-    res.json({ success: true, data: { ...newInv, id: displayId, practitioner: newInv.practitionerName, due: newInv.dueDate } })
+    })
   } catch (err) {
     next(err)
   }
@@ -3452,6 +3427,8 @@ const updatePatientAchievements = async (req, res, next) => {
   }
 }
 
+const { recordAiUsage } = require('../../utils/aiUsageTracker')
+
 const askAiRecoveryAssistant = async (req, res, next) => {
   try {
     const { message } = req.body
@@ -3502,6 +3479,15 @@ const askAiRecoveryAssistant = async (req, res, next) => {
     } else {
       responseText = `🤖 [AI Recovery Coach for ${patientName}]: I've reviewed your active care profile (${activePlan.condition || 'Rehabilitation Program'}). You are working with ${doctorName}. How can I assist you with your exercises, GP preparation, or recovery goals today?`
     }
+
+    await recordAiUsage({
+      reqUser: req.user,
+      clinicId: patient?.clinicId || null,
+      patientId: patient?.id || null,
+      feature: 'Patient Assistant',
+      model: 'clinical-context-assistant',
+      status: 'SUCCESS',
+    })
 
     res.json({
       success: true,

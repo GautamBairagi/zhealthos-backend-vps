@@ -1,5 +1,6 @@
 const prisma = require('../../config/db')
 const bcrypt = require('bcryptjs')
+const { provisionClinicWithOnboarding } = require('../../utils/clinicOnboardingService')
 
 // Helper function to format lead object consistently for frontend & database
 const formatLead = (lead) => {
@@ -420,19 +421,11 @@ const convertLead = async (req, res, next) => {
       ? parseFloat(value)
       : (parseFloat(lead.value) || 0)
 
-    const clinicCount = await prisma.clinic.count()
-    let clinicDisplayId = `CLN-${String(clinicCount + 1).padStart(6, '0')}`
-    for (let attempt = 1; attempt <= 20; attempt++) {
-      const exists = await prisma.clinic.findUnique({ where: { displayId: clinicDisplayId } }).catch(() => null)
-      if (!exists) break
-      clinicDisplayId = `CLN-${String(clinicCount + 1 + attempt).padStart(6, '0')}`
-    }
-
-    // Perform atomic transaction for Clinic, Branch, User, and UserBranch creation & Lead status update
+    // Perform atomic transaction for Clinic, Branch, Admin User, UserBranch, Subscription & Defaults + Lead update
     const [clinic, updatedLead, generatedPassword] = await prisma.$transaction(async (tx) => {
-      const createdClinic = await tx.clinic.create({
-        data: {
-          displayId: clinicDisplayId,
+      const provisioned = await provisionClinicWithOnboarding({
+        txClient: tx,
+        clinicData: {
           name: lead.companyName || lead.name || 'Converted Clinic',
           email: lead.email || '',
           phone: lead.phone || lead.contact || '',
@@ -441,54 +434,26 @@ const convertLead = async (req, res, next) => {
           tier: tier || 'Basic',
           revenue: finalValue,
           status: 'Active',
-        }
-      })
-
-      const mainBranch = await tx.branch.create({
-        data: {
-          clinicId: createdClinic.id,
-          name: 'Main Branch',
-          email: createdClinic.email,
-          phone: createdClinic.phone,
-          status: 'Active'
-        }
-      })
-
-      let defaultPassword = null
-      if (createdClinic.email && createdClinic.email.includes('@')) {
-        defaultPassword = '12345678'
-        const passwordHash = await bcrypt.hash(defaultPassword, 10)
-
-        const adminUser = await tx.user.upsert({
-          where: { email: createdClinic.email.toLowerCase().trim() },
-          update: {
-            status: 'ACTIVE',
-            role: 'CLINIC_ADMIN'
-          },
-          create: {
-            email: createdClinic.email.toLowerCase().trim(),
-            passwordHash: passwordHash,
-            name: createdClinic.contactPerson || createdClinic.name || 'Clinic Admin',
-            phone: createdClinic.phone || null,
-            role: 'CLINIC_ADMIN',
-            status: 'ACTIVE'
-          }
-        })
-
-        await tx.userBranch.upsert({
-          where: {
-            userId_branchId: {
-              userId: adminUser.id,
-              branchId: mainBranch.id
+        },
+        adminUserData: lead.email && lead.email.includes('@')
+          ? {
+              email: lead.email,
+              name: lead.contactPerson || lead.companyName || 'Clinic Admin',
+              phone: lead.phone || lead.contact || null,
+              forceRoleUpgrade: true,
             }
-          },
-          update: {},
-          create: {
-            userId: adminUser.id,
-            branchId: mainBranch.id
-          }
-        })
-      }
+          : null,
+        subscriptionData: {
+          amount: finalValue,
+        },
+        auditData: {
+          category: 'Onboarding',
+          action: `Lead converted to Clinic: ${lead.companyName || lead.name}`,
+          actor: assignedSalesperson,
+          role: req.user?.role || 'SALES_EXECUTIVE',
+          severity: 'Info',
+        },
+      })
 
       const history = Array.isArray(lead.history) ? lead.history : []
       history.push({ time: new Date().toISOString(), text: `Converted to Clinic successfully (Tier: ${tier || 'Basic'})` })
@@ -505,7 +470,7 @@ const convertLead = async (req, res, next) => {
         }
       })
 
-      return [createdClinic, leadUpdated, defaultPassword]
+      return [provisioned.clinic, leadUpdated, provisioned.temporaryPassword]
     })
 
     res.json({

@@ -1,6 +1,9 @@
+const crypto = require('crypto')
 const bcrypt = require('bcryptjs')
 const prisma = require('../../config/db')
-const { generateAccessToken, generateRefreshToken, verifyRefreshToken } = require('../../utils/token')
+const { generateAccessToken, generateRefreshToken, verifyAccessToken, verifyRefreshToken } = require('../../utils/token')
+const { provisionClinicWithOnboarding } = require('../../utils/clinicOnboardingService')
+const { resolveClinicIdFromReq } = require('../../utils/tenantContext')
 
 const login = async (req, res, next) => {
   try {
@@ -11,26 +14,23 @@ const login = async (req, res, next) => {
     }
 
     const cleanEmail = email.toLowerCase().trim()
+    const isProduction = process.env.NODE_ENV === 'production'
+    const allowDemoBypass = !isProduction && process.env.ALLOW_DEMO_CREDENTIALS === 'true'
 
     let user = await prisma.user.findUnique({
       where: { email: cleanEmail },
     })
 
-    if (!user) {
+    // Only provision SalesUser login in explicit local demo mode (never in production)
+    if (!user && allowDemoBypass) {
       const salesProfile = await prisma.salesUser.findFirst({
         where: { email: cleanEmail }
       }).catch(() => null)
 
       if (salesProfile) {
         const defaultPasswordHash = await bcrypt.hash('12345678', 10)
-        user = await prisma.user.upsert({
-          where: { email: salesProfile.email.toLowerCase().trim() },
-          update: {
-            status: 'ACTIVE',
-            role: 'SALES_EXECUTIVE',
-            passwordHash: defaultPasswordHash
-          },
-          create: {
+        user = await prisma.user.create({
+          data: {
             displayId: salesProfile.displayId || 'SLS-000001',
             email: salesProfile.email.toLowerCase().trim(),
             passwordHash: defaultPasswordHash,
@@ -48,11 +48,6 @@ const login = async (req, res, next) => {
     }
 
     let isMatch = await bcrypt.compare(password, user.passwordHash)
-    // Production Security Lock:
-    // Credentials MUST strictly match the registered bcrypt password hash.
-    // Demo backdoor bypass is strictly disabled in production.
-    const isProduction = process.env.NODE_ENV === 'production'
-    const allowDemoBypass = !isProduction && process.env.ALLOW_DEMO_CREDENTIALS === 'true'
 
     if (!isMatch && allowDemoBypass) {
       if (password === '12345678' || password === 'Password123!') {
@@ -69,23 +64,27 @@ const login = async (req, res, next) => {
       return res.status(401).json({ success: false, message: 'Invalid email or password.' })
     }
 
-    const payload = { userId: user.id, email: user.email, role: user.role }
-    const accessToken = generateAccessToken(payload)
-    const refreshToken = generateRefreshToken(payload)
-
-    // Save refresh token to DB (clean up expired/old tokens for this user first)
+    // Create persisted session record so both refreshToken and accessToken (sid) can be revoked on logout
     await prisma.refreshToken.deleteMany({
       where: { userId: user.id }
     }).catch(() => null)
 
+    const sessionId = crypto.randomUUID()
+    const basePayload = { userId: user.id, email: user.email, role: user.role, sid: sessionId }
+    const accessToken = generateAccessToken(basePayload)
+    const refreshToken = generateRefreshToken(basePayload)
+
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
     await prisma.refreshToken.create({
       data: {
+        id: sessionId,
         token: refreshToken,
         userId: user.id,
         expiresAt,
       },
     })
+
+    const resolvedClinicId = await resolveClinicIdFromReq({ user }).catch(() => null)
 
     return res.status(200).json({
       success: true,
@@ -96,6 +95,7 @@ const login = async (req, res, next) => {
           name: user.name,
           email: user.email,
           role: user.role,
+          clinicId: resolvedClinicId || null,
         },
         accessToken,
         refreshToken,
@@ -122,8 +122,16 @@ const refresh = async (req, res, next) => {
     }
 
     const decoded = verifyRefreshToken(refreshToken)
-    const payload = { userId: decoded.userId, email: decoded.email, role: decoded.role }
+    const user = await prisma.user.findUnique({
+      where: { id: decoded.userId },
+      select: { id: true, email: true, role: true, status: true },
+    })
+    if (!user || (user.status && user.status.toUpperCase() !== 'ACTIVE')) {
+      await prisma.refreshToken.deleteMany({ where: { id: savedToken.id } }).catch(() => null)
+      return res.status(401).json({ success: false, message: 'Account inactive or not found.' })
+    }
 
+    const payload = { userId: user.id, email: user.email, role: user.role, sid: savedToken.id }
     const newAccessToken = generateAccessToken(payload)
 
     return res.status(200).json({
@@ -139,10 +147,14 @@ const refresh = async (req, res, next) => {
 
 const me = async (req, res, next) => {
   try {
+    const resolvedClinicId = await resolveClinicIdFromReq(req).catch(() => null)
     return res.status(200).json({
       success: true,
       data: {
-        user: req.user,
+        user: {
+          ...req.user,
+          clinicId: resolvedClinicId || req.user?.clinicId || null,
+        },
       },
     })
   } catch (error) {
@@ -152,11 +164,24 @@ const me = async (req, res, next) => {
 
 const logout = async (req, res, next) => {
   try {
-    const { refreshToken } = req.body
+    const { refreshToken } = req.body || {}
     if (refreshToken) {
       await prisma.refreshToken.deleteMany({
         where: { token: refreshToken },
-      })
+      }).catch(() => null)
+    }
+
+    const authHeader = req.headers.authorization
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.split(' ')[1]
+      try {
+        const decoded = verifyAccessToken(token)
+        if (decoded?.sid) {
+          await prisma.refreshToken.deleteMany({ where: { id: decoded.sid } }).catch(() => null)
+        } else if (decoded?.userId) {
+          await prisma.refreshToken.deleteMany({ where: { userId: decoded.userId } }).catch(() => null)
+        }
+      } catch (_) {}
     }
     return res.status(200).json({ success: true, message: 'Logged out successfully.' })
   } catch (error) {
@@ -185,13 +210,16 @@ const register = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'An account with this email address already exists.' })
     }
 
-    // 2. Create Clinic
-    const clinicCount = await prisma.clinic.count()
-    const clinicDisplayId = `CLN-${String(clinicCount + 1).padStart(6, '0')}`
+    const existingClinic = await prisma.clinic.findFirst({
+      where: { email: cleanEmail }
+    }).catch(() => null)
+    if (existingClinic) {
+      return res.status(400).json({ success: false, message: 'A clinic with this email address already exists.' })
+    }
 
-    const clinic = await prisma.clinic.create({
-      data: {
-        displayId: clinicDisplayId,
+    // 2. Atomically provision Clinic, Main Branch, Admin User, UserBranch, Subscription & Clinic Defaults
+    const { clinic, adminUser: user } = await provisionClinicWithOnboarding({
+      clinicData: {
         name: organization.trim(),
         email: cleanEmail,
         contactPerson: fullName.trim(),
@@ -199,74 +227,36 @@ const register = async (req, res, next) => {
         status: 'Active',
         staffCount: 1,
         patientsCount: 0,
-        revenue: 0.0
-      }
-    })
-
-    // 3. Create Admin User linked to Clinic
-    const userCount = await prisma.user.count()
-    const userDisplayId = `ADM-${String(userCount + 1).padStart(6, '0')}`
-    const passwordHash = await bcrypt.hash(password, 10)
-
-    const user = await prisma.user.create({
-      data: {
-        displayId: userDisplayId,
+        revenue: chosenAmount,
+      },
+      adminUserData: {
         email: cleanEmail,
-        passwordHash,
         name: fullName.trim(),
-        role: 'CLINIC_ADMIN',
-        status: 'ACTIVE',
-        profileData: {
-          clinicId: clinic.id,
-          clinicName: clinic.name
-        }
-      }
-    })
-
-    // 4. Create Main Branch for Clinic
-    await prisma.branch.create({
-      data: {
-        clinicId: clinic.id,
-        name: `${clinic.name} Main Branch`,
-        email: cleanEmail,
-        timezone: 'AEDT'
-      }
-    }).catch(() => null)
-
-    // 5. Create Initial Subscription
-    await prisma.subscription.create({
-      data: {
-        clinicId: clinic.id,
-        clinicName: clinic.name,
-        plan: chosenPlan.toLowerCase().includes('tier') || chosenPlan.toLowerCase().includes('plan') ? chosenPlan : `${chosenPlan} Plan`,
-        status: 'Active',
+        password,
+      },
+      subscriptionData: {
+        billingCycle: chosenCycle,
         amount: chosenAmount,
-        billingCycle: chosenCycle
-      }
-    }).catch(() => null)
-
-    // 6. Log Audit Record
-    const auditCount = await prisma.auditLog.count()
-    await prisma.auditLog.create({
-      data: {
-        displayId: `AUD-${String(auditCount + 1).padStart(6, '0')}`,
+      },
+      auditData: {
         category: 'Registration',
-        action: `New Clinic registered: ${clinic.name}`,
+        action: `New Clinic registered: ${organization.trim()}`,
         actor: fullName.trim(),
         role: 'CLINIC_ADMIN',
-        target: clinic.name,
-        severity: 'Info'
-      }
-    }).catch(() => null)
+        severity: 'Info',
+      },
+    })
 
-    // 7. Generate Auth Tokens
-    const payload = { userId: user.id, email: user.email, role: user.role }
+    // 7. Generate Auth Tokens & Persist Session
+    const sessionId = crypto.randomUUID()
+    const payload = { userId: user.id, email: user.email, role: user.role, sid: sessionId }
     const accessToken = generateAccessToken(payload)
     const refreshToken = generateRefreshToken(payload)
 
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
     await prisma.refreshToken.create({
       data: {
+        id: sessionId,
         token: refreshToken,
         userId: user.id,
         expiresAt

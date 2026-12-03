@@ -81,15 +81,10 @@ const getChatContacts = async (req, res, next) => {
         }).catch(() => null)
         if (appt?.clinicId) clinicId = appt.clinicId
       }
-      if (!clinicId) {
-        const firstClinic = await prisma.clinic.findFirst().catch(() => null)
-        if (firstClinic) clinicId = firstClinic.id
-      }
-
-      // Fetch ONLY this clinic's active practitioners
+      // Fetch ONLY this patient's clinic practitioners (never fall back to Clinic #1)
       const practitioners = clinicId
         ? await prisma.practitioner.findMany({ where: { clinicId, status: 'Active' }, orderBy: { name: 'asc' } }).catch(() => [])
-        : await prisma.practitioner.findMany({ where: { status: 'Active' }, take: 5 }).catch(() => [])
+        : []
 
       const clinic = clinicId ? await prisma.clinic.findUnique({ where: { id: clinicId } }).catch(() => null) : null
       const clinicName = clinic?.name || 'Clinic'
@@ -178,9 +173,9 @@ const getChatContacts = async (req, res, next) => {
         })
       })
     } else if (isClinicAdmin) {
-      // 3. Clinic Admin Contacts: Platform HQ (Super Admin), Clinic Practitioners & Patients
-      if (prisma.clinic && !clinicId) {
-        const c = await prisma.clinic.findFirst().catch(() => null)
+      // 3. Clinic Admin Contacts: Platform HQ (Super Admin), Clinic Practitioners & Patients (strictly tenant-scoped)
+      if (!clinicId && req.user?.email) {
+        const c = await prisma.clinic.findFirst({ where: { email: String(req.user.email).toLowerCase().trim() } }).catch(() => null)
         if (c) clinicId = c.id
       }
 
